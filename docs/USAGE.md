@@ -8,12 +8,11 @@ fiora <COMMAND>
 Commands:
   init       一键初始化：工作区、规则、模型配置、运行时自举
   doctor     环境自检（运行时/规则/配置/凭据），--json 机器可读
-  run        全流水线：scan → evidence → process → chain → report（含 compose 自动触发）
+  run        全流水线：scan → evidence → process → compose → report
   scan       L1 规则通道候选生成（OpenGrep）
   explore    L1 语义通道：排除已覆盖路径的自我挖掘（消耗模型预算）
   evidence   L2 证据预装配（三者齐备骨架）
   process    L3 判定：triage → judge → revalidate（付费阶段）
-  chain      漏洞链拼接（数据流 / 权限递进 / 能力叠加）
   compose    组合狩猎：把单点安全的发现组合成 super-0day（A+B 成链）
   trace      查看一条发现的完整判定轨迹（推理/工具调用/结果）
   verify     L4 验证：pre/post-patch 差分复现 / 修复验证 + Agent 结论回填
@@ -109,7 +108,7 @@ fiora init --model openai/gpt-5.5 --api-key-env MY_KEY
 ### `fiora run` — 全流水线
 
 ```
-fiora run [--root <DIR>] [--model <ID>] [--thinking <LEVEL>] [--workers <N>] [--no-ai]
+fiora run [--root <DIR>] [--model <ID>] [--thinking <LEVEL>] [--workers <N>] [--no-ai] [--dry-run]
 ```
 
 | 参数 | 默认 | 说明 |
@@ -119,7 +118,8 @@ fiora run [--root <DIR>] [--model <ID>] [--thinking <LEVEL>] [--workers <N>] [--
 | `--workers` | `1` | 并行判定 worker 数（批次级并行，经 TTL 租约认领） |
 | `--no-ai` | 关 | 只跑免费阶段（scan + evidence + report），不调模型；交付零模型报告，provenance 会写明未判定 |
 | `--severity` | `high` | 书写阀（不是判定阀）：high=仅高危及以上写全契约（impact/PoC/前置），中低危只留最小字段省 token；**每条候选都会拿到判定结论**，报告展示范围跟随此参数 |
-| `--explore <N>` | auto | 语义探索会话预算（run 在探索前先自动跑项目画像，见 `fiora profile`）：auto=按未覆盖文件全量覆盖（大仓库会是数百上千个模型会话，启动时会先报数）；`--explore 0` 跳过探索只走规则通道 |
+| `--dry-run` | 关 | 只跑免费的 scan 阶段，然后估算判定批次数 / 探索会话数 / 待复核发现数 / 组合会话数，**不调任何模型**。大仓库在第一笔消耗前知道规模 |
+| `--explore <N>` | auto | 语义探索会话预算（run 在探索前先自动跑项目画像，见 `fiora profile`）：auto=盲扫封顶 64 会话 + 假设会话，超出部分如实报出余量；`--explore 0` 跳过探索只走规则通道 |
 
 ### `fiora scan` — L1 规则通道
 
@@ -129,6 +129,10 @@ fiora scan [--root <DIR>]
 
 OpenGrep 全仓扫描 + 三级规则库（builtin < `~/.fiora/rules` < `<root>/.fiora/rules`，同 id 高级覆盖），候选入账。免费、秒级。
 
+同时产出**入口面清单**（`surface.json`，覆盖率分母）：Go/Express/FastAPI/Django/Spring/JAX-RS
+的路由声明、Next.js 文件路由、Servlet 的 `@WebServlet` 与 `HttpServlet.do*`、队列消费者、
+定时任务。判定层据此拿到 entry——入口面为空的仓库，三要素缺一只能判 uncertain。
+
 ### `fiora explore` — L1 语义通道（自我挖掘）
 
 ```
@@ -137,12 +141,15 @@ fiora explore [--root <DIR>] [--budget <N>] [--rounds <N>] [--jobs <N>] [--model
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `--budget` | 自动（全量覆盖） | 最多消耗的 pi 会话数（未覆盖文件数 / 8，不封顶） |
+| `--budget` | 自动（盲扫封顶 64 会话） | 最多消耗的 pi 会话数；自动 = min(未覆盖文件数 / 8, 64) + 假设会话，超出部分如实报出余量 |
 | `--rounds` | `1` | 狩猎轮数：轮 1 广扫，轮 2+ 沿线索深挖（0day 回路） |
 | `--jobs` | `4` | 并发会话数（会话独立，结果单点合并） |
 | `--thinking` | `high` | 探索思考深度 |
 
 排除已覆盖路径，专攻规则盲区（零候选模块、语义异常、注释后门/压制告警）。plan/execute 分离：≥3 会话先出狩猎计划（假设清单），执行会话按假设分工；线索与覆盖核算追加到 `.fiora/hunt.md`（跨轮记忆）。
+
+> 自动预算的盲扫部分封顶 64 个会话（约 512 个文件）。万文件级仓库默认不再烧上千个会话；
+> 超出部分在启动时打印「N 个未覆盖文件本轮不扫」，要全量就 `--budget <N>`。
 
 ### `fiora evidence` — L2 证据预装配
 
@@ -167,13 +174,13 @@ fiora process [--root <DIR>] [--model <ID>] [--thinking <LEVEL>] [--budget-model
 
 triage（便宜模型排序）→ judge（贵模型深审：三者齐备 + 六问反驳 + 证据挂载）→ revalidate（独立 session 对抗复核，可改判）。
 
-### `fiora chain` — 漏洞链拼接
-
-```
-fiora chain [--root <DIR>]
-```
-
-对 TP findings 按三种模式自动拼链：数据流拼接 / 权限递进 / 能力叠加。
+判定契约多一道文风门：可读字段（title/description/impact/reasoning）必须是中文短句分点，
+英文长句直接触发修复轮，不再流到报告里靠 `refine`/`localize` 事后改写。
+复核只做一次：已复核过的发现（`revalidated_at` 有值）重跑 `process` 时跳过。
+每批完成打印一行进度（`process: batch i/n · …`）。
+判定输出走 **structured output**：模型读完代码、给出最终回答之后，后续回合（修复轮）在
+解码期套 JSON Schema，括号/层级错位从根上消失。首轮不套——部分模型在 JSON 模式下不再发
+工具调用，过早套会让它没读文件就作答。
 
 ### `fiora compose` — 组合狩猎（super-0day 面）
 
@@ -182,8 +189,11 @@ fiora compose [--root <DIR>] [--model <ID>] [--thinking <LEVEL>]
 ```
 
 把单点安全的发现组合成 super-0day：观察账本 + hunt.md 线索 → 组合假设（A+B 成链 / C 破保证）
-→ 逐条确认会话（真追代码，判定契约输出）→ 存活者收编为 finding。`fiora run` 在链组装后
-自动触发（观察 ≥3 条时）；单跑用于重审/补猎。
+→ 逐条确认会话（真追代码，判定契约输出）→ 存活者收编为 finding，并落成一条**攻击链**
+（步骤 = 它引用的账本发现）。`fiora run` 在判定后自动触发（观察 ≥3 条时）；单跑用于重审/补猎。
+
+> 链只来自 compose 的确认会话：两条发现类别相近不构成链，必须有会话真追过它们之间的流。
+> （0.2.x 的 `fiora chain` 按类别两两配对生成链，已移除。）
 
 ### `fiora trace` — 审计轨迹
 
@@ -233,6 +243,10 @@ fiora eval --corpus <DIR> [--model <ID>] [--thinking <LEVEL>] [--no-revalidate] 
 同属授权面，鉴权与授权在超族 `auth-mega` 互通）；或两条结论落在同一关注面
 （access / injection / execution）。理由：TP 的身份锚点是 `sink_symbol + enclosing_fn`，
 类别只是词表选择；但跨关注面（越权 vs SQLi）不能互相顶替。
+
+`eval` 每个案例前会**重置账本**（清 `.fiora/` 运行时状态与 `fiora-report/`，保留
+`config.json` 与项目级 `rules/`），分数是冷跑的。判定通道的分数**依赖模型**：换模型要重新
+建基线，不要跨模型比。
 
 `case.json` 里的 `"visible_to_rule": false` 标注「单文件规则看不见，需要跨文件语义」的期望
 （如租户身份取自请求头、路由挂载缺鉴权）。这类期望不进规则下限分母，它们的分母是语义通道，
@@ -296,7 +310,7 @@ fiora localize [--root <DIR>]   # 中文化（不动身份字段/代码/路径�
 
 ```
 fiora report [--root <DIR>] [--out <FILE>] [--severity high|all]
-              [--sarif <FILE>] [--fail-on <LEVEL>]
+              [--sarif <FILE>] [--fail-on <LEVEL>] [--diff]
 ```
 
 默认输出 `<root>/fiora-report/report.html` + `report.json`。单文件零依赖、离线可开、可归档。
@@ -308,6 +322,8 @@ fiora report [--root <DIR>] [--out <FILE>] [--severity high|all]
   误报（FalsePositive）不进结果；按 `(file, line, finding-id)` 排序，同一账本导出字节稳定；
   每条 finding 带 `partialFingerprints.fioraFindingId/v1`，行号漂移不改变身份；`enclosing_fn`
   落 `logicalLocations`；规则条目带 CWE 与 `security-severity`；
+- **`--diff`**：与同目录上一份 `report.json` 对比，在执行摘要里展示「自上一份报告以来的
+  变化」（新增 / 升级 / 降级 / 已解决 / 移除）。`fiora run` 默认开启；首次报告没有可对比对象；
 - **`--fail-on <LEVEL>`**：CI 门禁，存在 `LEVEL` 及以上的发现则退出码 1（`all|info|low|medium|high|critical`，
   与展示口径同一套 `severity_threshold`）。`--fail-on` / `--sarif` 的 `LEVEL` 非法值直接报错，不静默降级。
 
@@ -387,7 +403,7 @@ fiora process --model zai/glm-5.3-flash   # 单次显式覆盖（最优先）
 |---|---|---|
 | `<root>/.fiora/config.json` | 模型默认配置 | 入库（团队共享同一档位） |
 | `<root>/.fiora/rules/` | 项目级规则 | 入库（规则随代码一起评审） |
-| `<root>/.fiora/{files,findings,chains,evidence,runs,cache,sessions}/`、`audit-meta.json`、`tech.json`、`surface.json`、`hunt.md` | 账本与运行时状态 | 不入库（可重生成） |
+| `<root>/.fiora/{files,findings,chains,evidence,runs,cache,sessions,diffs}/`、`audit-meta.json`、`tech.json`、`surface.json`、`hunt.md`、`profile.json`、`compose-log.md` | 账本与运行时状态 | 不入库（可重生成） |
 | `<root>/fiora-report/` | `report.html` / `report.json` | 按需（交付物可入库） |
 | `<root>/log/` | 工作台 Agent 运行时自己写的日志 | 不入库 |
 
@@ -401,7 +417,6 @@ fiora process --model zai/glm-5.3-flash   # 单次显式覆盖（最优先）
 .fiora/runs/
 .fiora/cache/
 .fiora/sessions/
-.fiora/fiora.db
 .fiora/audit-meta.json
 .fiora/tech.json
 .fiora/surface.json

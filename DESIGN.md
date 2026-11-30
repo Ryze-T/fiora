@@ -61,16 +61,19 @@ fiora 单二进制（Rust workspace，cargo build 产出）
 
 ```
 .fiora/
-├── fiora.config.ts        # 项目配置 + 插件注册
+├── config.json            # 项目配置（模型默认值 / 档位）
 ├── INFO.md                # 仓库语义理解（业务/核心资产/信任边界），注入 prompt
 ├── files/<path>.json      # 文件账本：候选 + 分析历史
 ├── findings/<id>.json     # 漏洞发现（含 verdict + 证据引用）
 ├── chains/<id>.json       # 漏洞链（steps[] 引用 findingId）
 ├── evidence/<id>.json     # 证据附件（调用链/数据流坐标）
 ├── runs/<runId>.json      # 运行日志 + 成本
-├── fiora.db               # SQLite 派生索引（可随时从 JSON 重建，永不写回）
 ├── rules/                 # 项目级规则（团队共享，git 提交）
-├── prompts/               # 项目级 prompt 覆盖/追加
+├── sessions/              # 判定会话轨迹（`fiora trace` 的数据源）
+├── profile.json           # 项目画像（模型提取，注意力引导）
+├── hunt.md                # 语义探索的跨轮线索与覆盖核算
+├── compose-log.md         # 组合狩猎的收编/处刑留痕
+├── diffs/                 # 补丁差分结论（与实测记录正交）
 └── reports/               # 交付物
 ```
 
@@ -84,21 +87,19 @@ fiora 单二进制（Rust workspace，cargo build 产出）
   executor 接口预留分布式实现；
 - **成本记账**：每批次/每 finding 记 tokens+USD（`agent.cost`），`--max-cost-usd`
   优雅中断续跑，报告算「每真洞成本」；
-- **pipeline**：`scan → evidence → process(triage/judge/revalidate) → chain → report`，
+- **pipeline**：`scan → evidence → process(triage/judge/revalidate) → compose → report`，
   每阶段幂等可单独重跑（增量复跑由账本幂等性承担：已 `analyzed` 的文件不再进批次；
   `--diff` 语义的变更集筛选仍在路线图）。
 
 ### CLI
 
 ```
-fiora init | scan | evidence | process | chain | report | status | doctor
+fiora init | scan | evidence | process | compose | report | status | doctor
 fiora run    # 全流水线
 ```
 
-> **现状注记（供贡献者）**：上表是设计面全景。已实现另含 explore/compose/trace/
-> family/lab/eval/draft-rules/rules/models（见 docs/USAGE.md 命令全集）；
-> `resume` 由账本幂等续跑承担（无独立命令）；`fiora.config.ts` 现为 `config.json`；
-> `fiora.db` SQLite 派生索引未实现（JSON 直读已满足规模）；rules 的
+> 命令全集（含 explore/trace/family/lab/eval/draft-rules/rules/models/verify）见
+> docs/USAGE.md。`resume` 由账本幂等续跑承担（无独立命令）；rules 的
 > test/stats/new/export/update 在路线图。
 
 ---
@@ -192,10 +193,15 @@ revalidate（独立 session 换视角挑刺 + 查 git 历史）→ 改判/砍误
 
 ### 链式引擎（差异化核心）
 
-**确定性拼接点 + LLM 组装**（不许空想）：
-1. 从 TP findings 证据提取共享要素（同一数据对象/凭据/身份令牌/可写路径）；
-2. 三种拼法：数据流拼接 / 权限递进 / 能力叠加；
-3. 产出 `Chain{pattern, steps[], impact, severity}`，直接进报告链路图。
+**链只来自确认会话**（不许空想）：
+1. 组合会话读观察清单（TP/uncertain/FP + 狩猎线索，各带「为什么单看是安全的」），提出组合假设：
+   A 的产出喂进 B 的前置 / C 破掉 A 赖以安全的保证；
+2. 每条假设进独立确认会话，真追代码（read/grep，逐跳 file:line），按判定契约输出；
+3. 存活者收编为 finding（category=composition），并落成 `Chain{pattern, steps[], impact, severity}`，
+   步骤 = 它引用的账本发现；处刑者留痕 `.fiora/compose-log.md`。
+
+> 历史注记：0.2.x 曾有按类别两两配对的确定性拼链（read/exec/auth 分组），产出的是
+> 「类别组合」而非真实攻击链，已移除。
 
 ### 真实模型容错（实测教训）
 

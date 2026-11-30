@@ -3,7 +3,166 @@
 本项目的显著变更记录。版本号遵循 [SemVer](https://semver.org/)：
 0.x 阶段 minor = 破坏性/大功能，patch = 修复与小改进。
 
-## [Unreleased]
+## [0.3.0] — 2026-11-30
+
+### Added（判定输出的结构化约束）
+- **判定会话走 structured output**：`PiRequest.json_schema` 有值时，`PiRunner` 给 pi 挂上
+  内联扩展 `assets/pi/json-schema.mjs`，在请求体里注入 `response_format: json_schema`，
+  解码期保证合法 JSON。判定会话挂 `assets/judge-output.schema.json`（与 `JudgeOutput`
+  反序列化形状同源，`repro_pack` / `impact` / `evidence` 在 schema 里必填）。
+  **注入时机**：只在模型已经给出最终回答之后（修复轮/续写轮）才套 schema——实测
+  mimo-v2.6-pro 在 JSON 模式下不再发 tool_calls，过早注入会在它只 `find`/`ls` 了路径、
+  还没 `read` 的时候就锁死输出，逼它用占位符填 JSON。修复轮从头套（它只需重发 JSON）；
+- **`eval` 每案例前重置账本**：`corpus/*/repo/.fiora` 被 gitignore，本地会一直留着上次的
+  状态。不清理的话已 analyzed 的文件直接跳过判定，eval 测的是旧结论（实测：一次
+  「recall 36/36」其实一个判定批次都没跑）。现在每个案例从空账本开始，保留
+  `config.json` 与项目级 `rules/`；
+- **入口面识别 Servlet**：`@WebServlet("/x")` 声明与 `HttpServlet` 子类的 `doGet/doPost`
+  计入 surface。此前只认 Spring/JAX-RS，纯 Servlet 应用入口面为空，判定层拿不到 entry，
+  三要素缺一只能判 uncertain。
+
+### Fixed（模型输出容错，冷跑实测 mimo-v2.6-pro）
+- **`extract_json` 剥掉聊天模板结束符**：mimo 网关在 content 末尾留 `<|im_end|>`，
+  `json.loads` 报 Extra data；
+- **`rebuttals` 接受截断变体 `reb`**：模型把 key 截成 3 个字母、内容完整，此前整条
+  finding 以 missing field 落入拒答日志，整案例 recall 归零。只认这一个观测到的形状；
+- **空身份锚点的条目显式进拒答日志**：`sink_symbol` / `enclosing_fn` / `file` / `title`
+  为空的 finding 此前被 `retain` 静默丢弃，账本里连一行痕迹都没有（实测：一条
+  CRITICAL uncertain 无声消失）。现在拒答日志写明 title/category/severity/conclusion；
+- **修复提示精确指位**：`missing_brace_before_repro` 诊断「`verdict` 未闭合就写
+  `repro_pack`」并在提示里给出字符位置；`repro_pack_nested_in_verdict` 诊断
+  「`repro_pack` 嵌在 `verdict` 里」并在契约修复提示里说明层级。只诊断不修改输出；
+- **`judge.md` 重写输出格式说明**：列出 17 个顶层 key 的顺序与 brace discipline，
+  并加「READ BEFORE YOU JUDGE」——`find`/`ls` 只列路径，判定前必须 `read` 候选文件
+  并 grep 调用方。
+
+### 评测回归（mimo-v2.6-pro 冷跑，2026-11-27）
+
+口径：`fiora eval --corpus corpus --model mimo/mimo-v2.6-pro`（每案例重置账本，
+含 revalidate 全流水线）。与 volc 基线（recall 36/36 · precision 86%）**不同模型**，
+不是同口径对比，只说明框架侧修复的效果。
+
+| 阶段 | recall | JSON 坏输出 | 修复轮 |
+|---|---|---|---|
+| 冷跑 1（prompt 约束） | 7 案例里 5 个 0% | 7/10 | 10 次里 7 次失败 |
+| 冷跑 2（judge.md 重写 + 指位） | 27 案例里 18 个 100% | 4/14 | 13 次里 4 次失败 |
+| 冷跑 3（structured output） | **32/36** · precision 84% | **0/34** | 2 次，全部成功 |
+| 补调用方 + Servlet 入口 + 注入时机修正 | 3 个 Java 案例单独复跑全部 TP | — | — |
+| 冷跑 4（注入时机修正后全语料） | **33/36** · precision **97%** | 7/32 判定轮坏，修复轮 21/21 全部救回 | 21 次 |
+| 冷跑 4 的 3 个 0% 修复后单独复跑 | 3/3 全部 TP（见下） | — | — |
+
+冷跑 4 的 3 个 0% 各是一个新暴露的框架问题，均已修：
+- **`hardcoded-key-py`**：模型正确判硬编码生产密钥为 TP，却被「TP 必须有 entry+call_chain」
+  拒掉。三者齐备是对**注入类**的要求；硬编码凭据 / 弱加密 / TLS 禁用这类**状态型**缺陷
+  没有数据流。新增 `is_state_like_category`，状态型类别豁免 entry/chain/traced 三道门；
+- **`idor-go-object`**：修复轮里模型「为了保险再读一次文件」，被 schema 锁住不能发工具
+  调用，于是返回空 `findings`——一条 TP 在修复轮里无声消失。修复提示现在明确：
+  不要重新调查、不要调工具、不要丢发现，返回空数组算拒答不算修复；
+- **`xxe-java-dom`**：模型把 `repro_pack.actual` 的 key 也中文化成「实际」，整条 TP 被拒。
+  与 `reb` 同一纪律：`#[serde(alias = "实际")]`，只认这一个观测到的形状。
+
+冷跑 4 还确认：注入时机修正后，**32 个判定会话全部先 read/grep 再作答**（冷跑 3 是 4/12
+没读就答）；precision 从 84% 升到 97%（未标注判定从 6 条降到 1 条）。
+
+冷跑 3 剩余 4 个 0%：3 个是单文件语料无调用方，模型判 uncertain **判得对**（三者齐备
+缺一不立）；已给这三个案例补 Servlet 入口（`StateServlet` / `UserSearchServlet` /
+`XmlImportServlet`），复跑全部 TP。1 个是空锚点静默丢失，已修。
+文风门与 traced 门在 34 个会话里**一次都没触发**。
+
+### Added（可观测性与增量）
+- **`fiora run --dry-run`**：只跑免费的 scan 阶段，然后估算判定批次数、探索会话数、
+  待复核发现数、组合会话数与画像会话，不调任何模型。大仓库在第一笔消耗前知道规模；
+- **`fiora report --diff`**（`fiora run` 默认开启）：与同目录上一份 `report.json`
+  对比，在执行摘要里展示「自上一份报告以来的变化」——新增 / 升级 / 降级 /
+  已解决（TP→FP 或 disproved）/ 移除。增量复跑此前每次都是全量快照；
+- **验证结论追加历史**：`Finding.verification_history`。同一发现被反复
+  `verify record` 时，旧记录追加保留而不是被静默冲掉；相同结论重复回填幂等；
+- **`fiora profile` 生成 `INFO.md` 草稿**：画像已经读出业务/入口/信任边界，
+  只在 `INFO.md` 不存在或仍是 init 空模板时写入，用户改过的内容不碰；
+- **技术栈 playbook 成为运行时数据**：`tech_highlights` 的 12 份框架知识从硬编码
+  挪到 `assets/tech/<tag>.md`，用户可用 `~/.fiora/prompts/tech/<tag>.md` 覆盖或
+  新增（P8：改数据不重编译）。判定 / 探索计划 / 组合三个会话都读用户覆盖。
+
+### Fixed（诚实性与正确性）
+- **证据等级不再被「没写 quality」冒充**：`JudgeHop.quality` 缺省从 `traced` 改为
+  `llm`；`upgrade_with_chain` 只在每一跳都**显式**标 `traced`/`compiler` 时才升到
+  `CallchainVerified`。真阳性契约同步要求每一跳显式 `traced`。此前模型偷懒不标，
+  证据就自动变成「已验证调用链」；
+- **严重度可被更高优先级来源覆盖**：`Finding.severity_source`
+  （judge < revalidate < verify）。此前 additive-only 让首次判错的级别换更强模型
+  重跑也改不过来；现在复核与实测可以校正，低优先级不能覆盖高优先级；
+- **复核推翻的发现不再撑着一条链**：`Chain.broken_by`。复核翻成 FP 或实测
+  disproved 时，引用它的链标失效（不删，留审计轨迹），报告不再渲染；
+- **否定句不再被当成肯定证据**：`util::is_negated`。「未见绕过」「非 RCE」
+  「不构成命令执行」此前会被 `guard_check` / `family::classify` 的关键词匹配读成
+  「论证了绕过」「声称 RCE」，反而逃过降级。
+
+### Changed（性能与结构）
+- **账本进程内缓存**：`load_file` / `load_finding` / `list_ids` 走内存，写路径同步
+  更新缓存与磁盘。id 集只在**完整加载**后才信任（部分缓存不会藏掉磁盘上的其余
+  条目）。`pending()` / 报告覆盖率统计不再每次全仓读 JSON；
+- **调用链索引按文件内容哈希缓存**（`.fiora/cache/callchain/`）：断点续跑 /
+  增量复跑时未改动文件不重新 tree-sitter 解析；`evidence` 阶段打印命中率；
+- **报告代码上下文按文件分组读**：同一文件几十条发现此前读几十次；
+- **`semantic::explore` 拆成三阶段**：`build_session_plan`（纯计算，可独立测试）/
+  `run_sessions` / `merge_outcomes`；
+- **狩猎线索结构化**：explore 另存 `.fiora/hunt.json`，compose 从它读观察清单，
+  不再用字符串匹配解析自己写的 `hunt.md`（旧账本回落兼容）。
+
+### Removed（链引擎去伪）
+- **`fiora chain` 命令与类别配对拼链已移除**：原实现把 TP 发现按 read/exec/auth
+  分组两两配对，命中就生成一条「链」——产出的是类别组合，两条发现之间可能毫无
+  数据流关系，却以攻击链的形态进报告。现在链只来自 `fiora compose` 的确认会话：
+  组合假设经真追代码存活后收编为 finding，并落成 `Chain`（步骤 = 它引用的账本
+  发现）；处刑者留痕 `compose-log.md`。报告对步骤被 `--severity` 过滤掉的链
+  选择跳过，不画缺环的链。`ChainReach` / 传输层启发式一并删除。
+
+### Changed（成本与正确性）
+- **对抗性复核只做一次**：`Finding.revalidated_at` 有值即跳过。此前每次
+  `fiora process` 重跑都把全部 HIGH+ 发现重新复核一遍（成本翻倍，两次复核
+  结论还可能互相漂移）；
+- **可达性档位由判定模型输出**：`judge.md` 新增 `reach_tier` 枚举
+  （unconditional / network / deploy-mode / supply-chain / workflow），座次表与
+  验证清单按它排序。旧账本没有该字段时回落到原关键词推断（`"需"`/`"配置"`
+  这类单字几乎命中任何条件，不可靠，仅作兼容）；
+- **机械核查只在 sink 附近找安全语义**：此前整文件包含匹配，文件别处一个
+  `prepare()` / `escape(` 就能给这条 sink 背书，把真阳性降级。现在取 sink 行
+  ±6 行窗口；CVE 标记扫描仍看全文（修复注释可能在任何位置）；
+- **compose 收编前过机械核查**：此前 `cmd_compose` 直接 `upsert_finding`，绕过了
+  判定通道的五族降级与 CVE 标注；
+- **判定契约加文风门**：title / description / impact / reasoning 必须是中文短句
+  分点，英文长句直接触发修复轮，不再流到报告里靠 `refine` / `localize` 事后改写；
+- **语义探索自动预算封顶**：盲扫部分最多 64 个会话（约 512 个未覆盖文件），
+  超出部分启动时如实打印「N 个未覆盖文件本轮不扫」。万文件级仓库默认不再烧
+  1250+ 个会话；要全量就 `--budget <N>` / `--explore <N>` 显式给；
+- **`process` 逐批进度输出**：`process: batch i/n · 文件数 · 发现数 · 成本`，
+  大仓库不再静默几分钟到几十分钟。
+
+### Changed（结构）
+- **`agent.rs` 按命令拆分**：789 行的大杂烩拆为 `explore.rs` / `draft_rules.rs` /
+  `rewrite.rs` / `profile.rs`，共享支撑留在 `agent.rs`；
+- **租约心跳不再全仓扫描**：持有集在内存维护（claim 加入、complete 移出），
+  心跳只续约本 run 实际持有的文件；进程退出时不再全量 `release_run`
+  （每批已释放，进程被杀由 TTL 过期兜底）；
+- **DESIGN.md 对齐实现**：数据布局改为真实文件（`config.json` / `sessions/` /
+  `profile.json` / `compose-log.md` / `diffs/`），删掉未实现的 `fiora.config.ts` /
+  SQLite 索引 / `fiora.db`；`.gitignore` 与 USAGE 的账本清单同步。
+
+### Fixed（账本 / 租约 / 报告一致性批次）
+- **TTL 租约接入判定流水线**：`claim` / `heartbeat` / `release_run` 此前只有测试在用，
+  `process_pending` 的 worker 直接从内存队列取批次，两个 `fiora process` 进程并发会
+  重复判定同一批文件。现在每批判定前经租约认领，后台线程续约（可唤醒等待，小仓库
+  跑完不被续约线程拖住），批次失败立即释放租约回待判池，任何出口不留锁；
+  `claim` 与 `pending` 统一口径（复跑池文件同样可被认领）；
+- **`upsert_finding` 补齐 `impact` / `preconditions` 的 additive fill**：此前只填
+  `data_flow` / `evidence_ref` / `repro_pack` / `verdict` / `agent`，重跑或 `enrich`
+  补写的影响分析被静默丢弃。现在缺失即填、前置条件按条并集去重，已有值不覆盖；
+- **报告验证徽章按 `method` 判级**：`verify record` 写入的 `verdict` 只有
+  confirmed/disproved，等级在 `method` 里；此前 trigger-prove 被显示成 code-proof，
+  disproved 被显示成「已实测验证」。现在四级徽章各归其位，补丁差分单独标注；
+- **组合发现 id 前缀改为 `comp`**：与候选 id（`c`）区分，账本里可一眼分辨；
+- 文档数字同步：README / CONTRIBUTING / ARCHITECTURE 的测试数与 Node 版本
+  （≥22.19）对齐实现。
 
 ## [0.2.1] — 2026-11-18
 

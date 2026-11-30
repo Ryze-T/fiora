@@ -5,7 +5,6 @@ target/
 .fiora/chains/
 .fiora/evidence/
 .fiora/runs/
-.fiora/fiora.db
 # 审计运行时状态（`fiora run --root .` 自审时产生；config.json 与 rules/ 仍需入库）
 .fiora/audit-meta.json
 .fiora/tech.json
@@ -13,6 +12,11 @@ target/
 .fiora/cache/
 .fiora/sessions/
 .fiora/hunt.md
+.fiora/hunt.json
+.fiora/profile.json
+.fiora/compose-log.md
+.fiora/diffs/
+.fiora/rules-draft/
 # Agent 运行时写在 cwd 的日志
 log/
 .DS_Store
