@@ -706,12 +706,87 @@ pub fn normalize_category(raw: &str) -> String {
     while s.contains("--") {
         s = s.replace("--", "-");
     }
-    match s.as_str() {
+    // 规则 id 当类别（模型把候选 slug 原样抄进 category）：去掉规则前缀。
+    // `unauth-go-handler-no-auth` / `floor-ssrf-go` / `taint-py-sqli` 这类是**规则名**，
+    // 不是漏洞类别；不归一的话报告分组、能力族、finding 身份全被规则名打散
+    // （真实仓库实测：65 条鉴权类 TP 用了 8 种类别串，其中 3 种是规则名）。
+    for prefix in [
+        "floor-",
+        "taint-",
+        "unauth-go-handler-",
+        "unauth-python-",
+        "unauth-java-",
+    ] {
+        if let Some(stripped) = s.strip_prefix(prefix) {
+            s = stripped.to_string();
+        }
+    }
+    // 语言后缀：`ssrf-go` / `sqli-python` / `cmdi-java` / `xss-node` → 去语言
+    fn strip_lang_suffix(s: &str) -> Option<&str> {
+        [
+            "-go",
+            "-python",
+            "-py",
+            "-java",
+            "-kotlin",
+            "-node",
+            "-js",
+            "-ts",
+            "-typescript",
+            "-ruby",
+        ]
+        .iter()
+        .find(|suf| s.ends_with(*suf) && s.len() > suf.len() + 2)
+        .map(|suf| &s[..s.len() - suf.len()])
+    }
+    if let Some(stripped) = strip_lang_suffix(&s) {
+        s = stripped.to_string();
+    }
+    // 中置语言标签：`py-sqli` / `go-cmdi`（规则名 taint-py-sqli 去前缀后剩下 py-sqli）
+    for lang in [
+        "py-", "go-", "java-", "python-", "js-", "ts-", "node-", "ts-", "ruby-", "kt-",
+    ] {
+        if let Some(stripped) = s.strip_prefix(lang) {
+            s = stripped.to_string();
+            break;
+        }
+    }
+    let s = match s.as_str() {
         "pathtraversal" => "path-traversal".to_string(),
         "missing-authz" => "missing-authorization".to_string(),
         "insecure-deserialization" => "deserialization".to_string(),
+        // 鉴权/授权面：判定层自由措辞产生的同义变体归一到两个词
+        // （缺鉴权 = 没有守卫；越权 = 有守卫但没校验归属）。只收已观测到的变体。
+        "auth-bypass"
+        | "authz-bypass"
+        | "authentication-bypass"
+        | "no-auth"
+        | "missing-auth"
+        | "missing-authentication" => "missing-authorization".to_string(),
+        "authz-missing" | "authz" | "authorization-missing" => "missing-authorization".to_string(),
+        "idor-identity-from-request"
+        | "insecure-direct-object-reference"
+        | "broken-access-control"
+        | "broken-access"
+        | "object-level-authorization" => "idor".to_string(),
+        "headerinjection" | "header-injection" | "crlf-injection" => "header-injection".to_string(),
+        "ssrf" | "server-side-request-forgery" => "ssrf".to_string(),
+        "cmdi" | "command-injection" | "rce-cmdi" => "cmdi".to_string(),
+        "sqli" | "sql-injection" | "sqlinjection" => "sqli".to_string(),
+        "xxe" | "xml-external-entity" => "xxe".to_string(),
+        "ssti" | "template-injection" => "ssti".to_string(),
+        "lfi" | "local-file-inclusion" => "path-traversal".to_string(),
+        "deser" | "unsafe-deserialization" => "deserialization".to_string(),
+        "hardcoded" | "hardcoded-credential" | "hardcoded-secret" | "hardcoded-secrets" => {
+            "hardcoded-secret".to_string()
+        }
+        "weak-crypto" | "weak-cryptography" | "insecure-crypto" => "weak-crypto".to_string(),
+        "tls-insecure" | "insecure-tls" | "tls" => "insecure-tls".to_string(),
+        "openredirect" | "open-redirect" => "open-redirect".to_string(),
+        "false-pattern" | "false-positive" | "none" => "not-a-vulnerability".to_string(),
         other => other.to_string(),
-    }
+    };
+    s
 }
 
 /// Convert a validated judge finding into the ledger entity.
@@ -827,10 +902,37 @@ mod category_tests {
         );
     }
 
+    /// 真实仓库实测（agentic_soc，966 Go 文件）：65 条鉴权类 TP 用了 8 种类别串，
+    /// 其中 3 种是规则名（模型把候选 slug 抄进 category）。全部归一到两个词。
+    #[test]
+    fn real_repo_auth_variants_collapse() {
+        for v in [
+            "auth-bypass",
+            "authz-bypass",
+            "missing-auth",
+            "missing-authorization",
+            "authz-missing",
+            "unauth-go-handler-no-auth",
+        ] {
+            assert_eq!(normalize_category(v), "missing-authorization", "{v}");
+        }
+        for v in ["idor", "idor-identity-from-request"] {
+            assert_eq!(normalize_category(v), "idor", "{v}");
+        }
+        // 规则名前缀 / 语言后缀
+        assert_eq!(normalize_category("floor-ssrf-go"), "ssrf");
+        assert_eq!(normalize_category("taint-py-sqli"), "sqli");
+        assert_eq!(
+            normalize_category("floor-headerinjection-go"),
+            "header-injection"
+        );
+        assert_eq!(normalize_category("rce-python-eval"), "rce-python-eval");
+        assert_eq!(normalize_category("false-pattern"), "not-a-vulnerability");
+    }
+
     #[test]
     fn untouched_categories_pass_through() {
         assert_eq!(normalize_category("ssrf"), "ssrf");
-        assert_eq!(normalize_category("rce-python-eval"), "rce-python-eval");
         assert_eq!(normalize_category("cache-poisoning"), "cache-poisoning");
     }
 }

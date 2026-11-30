@@ -3,6 +3,30 @@
 本项目的显著变更记录。版本号遵循 [SemVer](https://semver.org/)：
 0.x 阶段 minor = 破坏性/大功能，patch = 修复与小改进。
 
+## [Unreleased]
+
+### Fixed（真实仓库试跑暴露）
+- **类别归一扩大**：真实仓库（966 Go 文件）实测，65 条鉴权类 TP 用了 8 种类别串，
+  其中 3 种是**规则名**（模型把候选 slug `unauth-go-handler-no-auth` / `floor-ssrf-go` /
+  `taint-py-sqli` 原样抄进 `category`）。规则名不归一会让报告分组、能力族、finding 身份
+  全被打散。现在去掉规则前缀与语言标签，并把已观测到的同义变体归一
+  （`auth-bypass` / `authz-bypass` / `missing-auth` → `missing-authorization`，
+  `idor-identity-from-request` → `idor`，`headerinjection` → `header-injection` 等）。
+  类别参与 finding_id 推导，旧账本同发现 id 会变化（0.x 接受）。
+
+### 真实仓库试跑记录（agentic_soc，966 Go 文件，mimo-v2.6-pro）
+
+`fiora run --dry-run` 36 秒：972 源文件 · 814 规则候选（覆盖 283 文件）· 57 个判定批次 ·
+探索 96 会话（689 未覆盖文件，177 个超出自动预算本轮不扫）。
+
+全量 run（`--workers 4 --explore 0`）跑到 48/57 批次时被超时杀掉，已产出 412 条发现：
+76 TP（4 CRITICAL / 66 HIGH）、25 uncertain、311 FP。**与此前 vuln-mining 的人工审计报告
+对比：10 个已知发现里 9 个被 fiora 找回**（H1-H5、M1-M2、L2-L3），只有 L1
+（`SecurityScanIgnoreMW` 扫描绕过）没找到——它是中间件里的条件放行，规则通道看不见，
+而这次探索通道是关着的。
+
+成本：48 批次 315 万 token（约 6.5 万/批），全量判定约 370 万；复核阶段没跑到。
+
 ## [0.3.0] — 2026-11-30
 
 ### Added（判定输出的结构化约束）
