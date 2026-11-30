@@ -52,9 +52,17 @@ pub fn pre_assemble(
     surface: &[SurfaceEntry],
     root: &std::path::Path,
 ) -> HashMap<String, Evidence> {
-    // 层 2：全仓索引一次（同一 root 只解析一次；本函数一次接收全部候选，
-    // 所以不需要跨调用缓存——原实现的全局 CHAIN_CACHE 是「每文件重建索引」
-    // 时代的遗留，已删），逐候选反向追链（2~3 跳预算）
+    pre_assemble_with_stats(candidates, surface, root).0
+}
+
+/// 同 [`pre_assemble`]，并返回调用链索引的诊断信息（缓存命中/未命中、未解析文件数）。
+pub fn pre_assemble_with_stats(
+    candidates: &[Candidate],
+    surface: &[SurfaceEntry],
+    root: &std::path::Path,
+) -> (HashMap<String, Evidence>, callchain::CallIndex) {
+    // 层 2：全仓索引一次，逐候选反向追链（2~3 跳预算）。单文件抽取结果按内容
+    // 哈希缓存在 `.fiora/cache/callchain/`，未改动文件不重新解析。
     let chain_index = callchain::CallIndex::index_repo(root);
     let mut out = HashMap::new();
     for c in candidates {
@@ -121,14 +129,20 @@ pub fn pre_assemble(
             },
         );
     }
-    out
+    (out, chain_index)
 }
 
 /// Merge the agent's traced chain into the evidence and upgrade the grade
 /// honestly: a fully traced chain reaches `CallchainVerified`; the taint trace
 /// (if any) keeps `DataflowVerified` on top.
 pub fn upgrade_with_chain(e: &mut Evidence, hops: Vec<CallHop>, entries: Vec<EntryAnchor>) {
-    if hops.iter().all(|h| h.quality != HopQuality::Unresolved) && !hops.is_empty() {
+    // 只有**每一跳都被显式标为 traced/compiler** 才升级。`Llm`（模型没写 quality
+    // 时的缺省）和 `Unresolved` 都不算：否则模型偷懒不标，证据就自动变成「已验证」。
+    if hops
+        .iter()
+        .all(|h| matches!(h.quality, HopQuality::Traced | HopQuality::Compiler))
+        && !hops.is_empty()
+    {
         e.grade = match e.grade {
             EvidenceGrade::Inferred | EvidenceGrade::CallchainVerified
                 if e.tool != "opengrep-taint" =>

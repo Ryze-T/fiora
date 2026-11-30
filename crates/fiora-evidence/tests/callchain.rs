@@ -504,3 +504,38 @@ fn unsupported_or_jsx_files_are_never_parsed_with_the_wrong_grammar() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn per_file_cache_skips_reparsing_unchanged_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::write(
+        root.join("pkg/a.go"),
+        "package pkg\n\nfunc Inner(x string) string { return x }\n\nfunc Outer(q string) string { return Inner(q) }\n",
+    )
+    .unwrap();
+    let first = fiora_evidence::callchain::CallIndex::index_repo(root);
+    assert_eq!(first.cache_misses, 1, "首次必须解析");
+    assert_eq!(first.cache_hits, 0);
+    assert!(
+        root.join(".fiora/cache/callchain").is_dir(),
+        "缓存目录应建立"
+    );
+
+    let second = fiora_evidence::callchain::CallIndex::index_repo(root);
+    assert_eq!(second.cache_hits, 1, "未改动文件第二次走缓存");
+    assert_eq!(second.cache_misses, 0);
+    // 索引结果一致
+    assert_eq!(first.function_names().len(), second.function_names().len());
+
+    // 改动文件 → 哈希变 → 重新解析
+    std::fs::write(
+        root.join("pkg/a.go"),
+        "package pkg\n\nfunc Inner(x string) string { return x }\n\nfunc Outer(q string) string { return Inner(q) }\nfunc Extra() {}\n",
+    )
+    .unwrap();
+    let third = fiora_evidence::callchain::CallIndex::index_repo(root);
+    assert_eq!(third.cache_misses, 1);
+    assert_eq!(third.function_names().len(), 3);
+}

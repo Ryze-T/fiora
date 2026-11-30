@@ -5,7 +5,7 @@
 //! 建议验证等级 + 打法提示。Agent 读 `report.json` 的 `verification_checklist`
 //! 驱动验证，结论经 `fiora verify record` 回填。
 
-use fiora_core::family::{cwe_for, reach_tier, Family};
+use fiora_core::family::{cwe_for, tier_of, Family};
 use fiora_core::{Finding, VerdictConclusion};
 use serde::Serialize;
 
@@ -86,7 +86,7 @@ pub fn build_checklist(findings: &[Finding]) -> Vec<VerifyTask> {
                 title: f.title.clone(),
                 severity: format!("{:?}", f.severity),
                 family: fam.label().to_string(),
-                tier: reach_tier(&f.preconditions).label().to_string(),
+                tier: tier_of(f).label().to_string(),
                 cwe: cwe_for(f).map(|s| s.to_string()),
                 preconditions: f.preconditions.clone(),
                 repro,
@@ -195,6 +195,7 @@ mod tests {
             slug: cat.into(),
             title: title.into(),
             severity: Severity::Critical,
+            severity_source: fiora_core::SeveritySource::Judge,
             category: cat.into(),
             file: "a.py".into(),
             line: 1,
@@ -232,6 +233,9 @@ mod tests {
             chain_ids: vec![],
             agent: None,
             verification: None,
+            verification_history: vec![],
+            revalidated_at: None,
+            reach_tier: None,
         }
     }
 
@@ -294,6 +298,7 @@ mod tests {
             surface: vec![],
             method_notes: vec![],
             cost_summary: None,
+            diff: None,
         };
         let out = render_json(&d);
         assert!(out.contains("verificationChecklist"), "JSON 含清单");

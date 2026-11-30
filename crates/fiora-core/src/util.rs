@@ -42,8 +42,71 @@ pub fn contains_word(hay: &str, word: &str) -> bool {
     false
 }
 
+/// 否定语境检测：关键词命中处的前文是否在否定它（「未见绕过」「无法绕过」
+/// 「不存在绕过」「非 RCE」「not exploitable」）。所有「从自由文本里猜定性」的
+/// 关键词匹配在采信前都要过这一道，否则模型写一句否定句反而成了肯定证据。
+pub fn is_negated(hay: &str, idx: usize) -> bool {
+    let before: String = hay[..idx]
+        .chars()
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    // 中文否定词与关键词之间常隔一个动词（「不构成命令执行」「不能实现 RCE」），
+    // 所以看前文 6 个字里**是否出现**否定词，而不是紧贴关键词。
+    const NEG: &[&str] = &[
+        "未见",
+        "无法",
+        "不能",
+        "不可",
+        "不曾",
+        "并未",
+        "没有",
+        "不存在",
+        "难以",
+        "排除",
+        "不构成",
+        "不形成",
+        "不导致",
+        "不会",
+        "不是",
+        "非",
+        "未",
+        "无",
+        "not ",
+        "no ",
+        "cannot",
+        "never",
+        "without",
+        "unlikely",
+    ];
+    NEG.iter().any(|n| before.contains(n))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn negation_is_detected_before_the_keyword() {
+        assert!(super::is_negated(
+            "现场未见绕过",
+            "现场未见绕过".find("绕过").unwrap()
+        ));
+        assert!(super::is_negated(
+            "该问题非 RCE",
+            "该问题非 RCE".find("RCE").unwrap()
+        ));
+        assert!(super::is_negated(
+            "no bypass possible",
+            "no bypass possible".find("bypass").unwrap()
+        ));
+        assert!(!super::is_negated(
+            "论证了白名单绕过",
+            "论证了白名单绕过".find("绕过").unwrap()
+        ));
+        assert!(!super::is_negated("可 RCE", "可 RCE".find("RCE").unwrap()));
+    }
     #[test]
     fn word_boundary_no_source_false_positive() {
         assert!(super::contains_word("RCE via pickle", "rce"));

@@ -292,7 +292,10 @@ pub struct GuardAssessment {
 }
 
 fn hit(markers: &[&str], hay: &str) -> bool {
-    markers.iter().any(|m| hay.contains(m))
+    markers.iter().any(|m| {
+        hay.match_indices(m)
+            .any(|(i, _)| !fiora_core::util::is_negated(hay, i))
+    })
 }
 
 /// 定性声称匹配（词边界——"rce" 不误配 "source"）。
@@ -316,11 +319,14 @@ pub fn assess(
 ) -> GuardAssessment {
     let judge_hay = format!("{title}\n{impact}\n{description}");
     let claimed = claim_hit(fam.claim_keywords, &judge_hay);
+    // 安全语义只在 **sink 附近**找：整文件包含匹配会把别处的 `prepare`/`escape(`
+    // 算到这条发现头上（变量名、注释、无关调用都会误伤），把真阳性降级。
     let cited_hay = format!("{judge_hay}\n{file_context}");
+    let near_sink = sink_window(probe_shape, sink_symbol, file_context);
     let safe_semantics = fam
         .safe_semantics
         .iter()
-        .find(|(p, _)| cited_hay.contains(p))
+        .find(|(p, _)| near_sink.contains(p))
         .map(|(_, s)| *s);
     let unsafe_cited = hit(fam.unsafe_citations, &cited_hay);
     let sink_hit = hit(
@@ -360,6 +366,24 @@ pub fn assess(
         unsafe_cited,
         downgrade,
     }
+}
+
+/// sink 附近的代码窗口：`file_context` 是整份源文件时取 sink 行 ±N 行；
+/// 测试/调用方给的短片段（不含 sink 行）原样返回。
+fn sink_window(probe_shape: Option<&str>, sink_symbol: &str, file_context: &str) -> String {
+    let lines: Vec<&str> = file_context.lines().collect();
+    if lines.len() <= 12 {
+        return file_context.to_string();
+    }
+    let needle = probe_shape
+        .filter(|s| !s.is_empty())
+        .unwrap_or(sink_symbol)
+        .to_string();
+    let Some(idx) = lines.iter().position(|l| l.contains(needle.as_str())) else {
+        return String::new();
+    };
+    let (lo, hi) = (idx.saturating_sub(6), (idx + 7).min(lines.len()));
+    lines[lo..hi].join("\n")
 }
 
 /// 扫描 `CVE-YYYY-NNNNN` 标记（已知洞消歧）。字符边界安全。
@@ -444,6 +468,7 @@ mod tests {
             slug: category.into(),
             title: title.into(),
             severity: Severity::Critical,
+            severity_source: fiora_core::SeveritySource::Judge,
             category: category.into(),
             file: "a.py".into(),
             line: 1,
@@ -461,6 +486,9 @@ mod tests {
             chain_ids: vec![],
             agent: None,
             verification: None,
+            verification_history: vec![],
+            revalidated_at: None,
+            reach_tier: None,
         }
     }
 
@@ -715,6 +743,51 @@ mod tests {
         assert!(
             apply_mechanical_review(&mut f, "torch.load(path, weights_only=True)").is_none(),
             "幂等"
+        );
+    }
+
+    #[test]
+    fn safe_semantics_far_from_the_sink_do_not_downgrade() {
+        // 整文件匹配的误伤：文件别处有个 `prepare()`，与这条 sink 无关。
+        let mut ctx = String::new();
+        for i in 0..40 {
+            ctx.push_str(&format!("func helper{i}() {{ stmt := db.prepare(...) }}\n"));
+        }
+        ctx.push_str("func QueryUser(db *sql.DB, q string) {\n");
+        ctx.push_str("    rows, _ := db.Query(\"select * from t where id = \" + q)\n");
+        ctx.push_str("}\n");
+        let a = assess(
+            &SQLI,
+            "SQL 注入",
+            "可注入数据库",
+            "拼接进查询",
+            "db.Query",
+            Some("db.Query("),
+            &ctx,
+        );
+        assert!(
+            a.downgrade.is_none(),
+            "远处的 prepare 不得给这条 sink 背书: {:?}",
+            a.downgrade
+        );
+    }
+
+    #[test]
+    fn negated_bypass_is_not_a_bypass_argument() {
+        // 模型写「未见绕过」是在说没有绕过，不是在论证绕过；此前这句反而让它逃过降级。
+        let a = assess(
+            &RCE,
+            "权重加载可 RCE",
+            "weights_only=True 在场，未见绕过",
+            "加载权重",
+            "torch.load",
+            None,
+            "return torch.load(f, weights_only=True)",
+        );
+        assert!(
+            a.downgrade.is_some(),
+            "否定句不算论证绕过，应降级: {:?}",
+            a.downgrade
         );
     }
 

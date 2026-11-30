@@ -7,14 +7,15 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Duration;
 
 use fiora_core::{AgentProvenance, Cost, Evidence, EvidenceGrade, FileStatus, Ledger, Verdict};
 use fiora_evidence::upgrade_with_chain;
 
 use crate::pi::{PiError, PiRequest, PiRunner, ThinkingLevel};
 use crate::prompts::{
-    contract_repair_prompt, json_repair_prompt, judge_prompt, load_or_default, revalidate_prompt,
-    triage_prompt,
+    contract_repair_prompt, json_repair_prompt, judge_prompt_with, load_or_default,
+    revalidate_prompt, triage_prompt,
 };
 use crate::verdict::{entries_to_core, hops_to_core, into_core, parse_judge_output, JudgeOutput};
 
@@ -33,6 +34,8 @@ pub struct ProcessConfig {
     pub max_cost_usd: Option<f64>,
     /// 严重度范围（唯一资源调节阀）："high"=高危及以上全契约、其余精简；"all"=全量全契约。
     pub severity_scope: String,
+    /// 批次租约 TTL：判定期间后台续约，进程崩溃后到期自动回待判池。
+    pub lease_ttl: Duration,
 }
 
 impl Default for ProcessConfig {
@@ -47,6 +50,7 @@ impl Default for ProcessConfig {
             revalidate: true,
             max_cost_usd: None,
             severity_scope: "high".to_string(),
+            lease_ttl: Duration::from_secs(600),
         }
     }
 }
@@ -172,6 +176,7 @@ pub fn process_pending(
     // claims its files through the lease so crashes cannot double-process.
     let batches: Vec<Vec<(String, Vec<fiora_core::Candidate>)>> =
         work.chunks(cfg.batch_files).map(|c| c.to_vec()).collect();
+    let total_batches = batches.len();
     let queue = std::sync::Arc::new(std::sync::Mutex::new(batches.into_iter()));
     let cost = std::sync::Arc::new(std::sync::Mutex::new(Cost::zero()));
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -180,8 +185,44 @@ pub fn process_pending(
 
     let first_err = std::sync::Arc::new(std::sync::Mutex::new(None::<PipelineError>));
     let priorities = std::sync::Arc::new(priorities);
+    // 租约续约：判定会话可达数分钟，固定 TTL 会让长批次在跑的过程中被判「过期」
+    // 而被另一个进程偷走。后台线程定期续约本 run 持有的租约。
+    // 持有集在内存里维护（claim 时加入、complete 时移出），心跳不再全仓扫描账本。
+    let lease_ttl = cfg.lease_ttl;
+    let held: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>> =
+        Default::default();
+    let hb_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let active_workers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wake = std::sync::Arc::new(std::sync::Condvar::new());
+    let wake_flag = std::sync::Arc::new(std::sync::Mutex::new(()));
+    let done_batches = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
+        let hb_stop = &hb_stop;
+        let wake = &wake;
+        let wake_flag = &wake_flag;
+        let held = &held;
+        scope.spawn(move || {
+            let every = (lease_ttl / 4).min(Duration::from_secs(5));
+            loop {
+                let guard = wake_flag.lock().unwrap();
+                let (guard, _) = wake
+                    .wait_timeout_while(guard, every, |_| {
+                        !hb_stop.load(std::sync::atomic::Ordering::Relaxed)
+                    })
+                    .unwrap_or_else(|e| e.into_inner());
+                let stopped = hb_stop.load(std::sync::atomic::Ordering::Relaxed);
+                drop(guard);
+                if stopped {
+                    break;
+                }
+                let now_held: Vec<String> = held.lock().unwrap().iter().cloned().collect();
+                if !now_held.is_empty() {
+                    let _ = ledger.heartbeat(&now_held, run_id, lease_ttl);
+                }
+            }
+        });
         for _ in 0..cfg.workers.max(1) {
+            active_workers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let priorities = &priorities;
             let queue = &queue;
             let cost = &cost;
@@ -189,35 +230,81 @@ pub fn process_pending(
             let parts = &parts;
             let batch_counter = &batch_counter;
             let first_err = &first_err;
-            scope.spawn(move || loop {
-                if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    break;
-                }
-                if let Some(cap) = cfg.max_cost_usd {
-                    if cost.lock().unwrap().usd >= cap {
-                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let active_workers = &active_workers;
+            let hb_stop = hb_stop.clone();
+            let wake = wake.clone();
+            let wake_flag = wake_flag.clone();
+            let held = held.clone();
+            let done_batches = &done_batches;
+            scope.spawn(move || {
+                loop {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
-                }
-                let batch = queue.lock().unwrap().next();
-                let Some(batch) = batch else { break };
-                let idx = batch_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                match judge_batch(ctx, cfg, run_id, idx, &batch, priorities) {
-                    Ok(part) => {
-                        cost.lock().unwrap().merge(&part.cost);
-                        parts.lock().unwrap().push(part);
-                    }
-                    Err(e) => {
-                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                        let mut slot = first_err.lock().unwrap();
-                        if slot.is_none() {
-                            *slot = Some(e);
+                    if let Some(cap) = cfg.max_cost_usd {
+                        if cost.lock().unwrap().usd >= cap {
+                            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                            break;
                         }
                     }
+                    let batch = queue.lock().unwrap().next();
+                    let Some(batch) = batch else { break };
+                    // 租约认领：被别的进程持走的文件不进本批（跨进程不重复判定）。
+                    let paths: Vec<String> = batch.iter().map(|(rel, _)| rel.clone()).collect();
+                    let (claimed, _) = match ledger.claim(&paths, run_id, lease_ttl) {
+                        Ok(x) => x,
+                        Err(e) => {
+                            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                            let mut slot = first_err.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(PipelineError::Io(e));
+                            }
+                            break;
+                        }
+                    };
+                    if claimed.is_empty() {
+                        continue;
+                    }
+                    held.lock().unwrap().extend(claimed.iter().cloned());
+                    let batch: Vec<_> = batch
+                        .into_iter()
+                        .filter(|(rel, _)| claimed.contains(rel))
+                        .collect();
+                    let idx = batch_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let result = judge_batch(ctx, cfg, run_id, idx, &batch, priorities);
+                    held.lock().unwrap().retain(|r| !claimed.contains(r));
+                    let n = done_batches.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    match result {
+                        Ok(part) => {
+                            eprintln!(
+                                "process: batch {n}/{total_batches} · {} file(s) · {} finding(s) · ${:.4}",
+                                part.files, part.findings, part.cost.usd
+                            );
+                            cost.lock().unwrap().merge(&part.cost);
+                            parts.lock().unwrap().push(part);
+                        }
+                        Err(e) => {
+                            // 本批没判完：立刻释放租约，文件回待判池（可续跑）。
+                            let _ = ledger.release_batch(&claimed, run_id);
+                            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                            let mut slot = first_err.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(e);
+                            }
+                        }
+                    }
+                }
+                // 最后一个离开的 worker 负责停心跳：此时没有批次在判，续约已无意义。
+                if active_workers.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+                    hb_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let _guard = wake_flag.lock().unwrap();
+                    wake.notify_all();
                 }
             });
         }
     });
+    // 进程内每批都已释放（complete / release_batch）；进程被杀时由 TTL 过期兜底，
+    // 不在这里再全仓扫描一遍账本。
 
     if let Some(e) = first_err.lock().unwrap().take() {
         return Err(e);
@@ -356,6 +443,11 @@ fn revalidate_all(
         if !needs {
             continue;
         }
+        // 已复核过的不再复核：此前每次 `process` 重跑都把全部 HIGH+ 发现重新
+        // 复核一遍（成本翻倍，且两次复核结论可能互相漂移）。
+        if f.revalidated_at.is_some() {
+            continue;
+        }
         let finding_json = serde_json::to_string(&f).unwrap_or_default();
         let req = PiRequest {
             prompt: revalidate_prompt(&finding_json),
@@ -366,6 +458,8 @@ fn revalidate_all(
             system_prompt: None,
             timeout: None,
             tools: None,
+            json_schema: None,
+            force_schema_from_start: false,
         };
         let outcome = runner.run(root, &req)?;
         cost.merge(&outcome.cost);
@@ -374,7 +468,22 @@ fn revalidate_all(
             .record_cost(run_id, &outcome.cost, &fiora_core::util::now_iso())
             .map_err(PipelineError::Io)?;
         if let Some(v) = parse_revalidation(&outcome.text) {
-            ledger.set_verdict(&fid, v).map_err(PipelineError::Io)?;
+            let flipped_to_fp = v.conclusion == fiora_core::VerdictConclusion::FalsePositive;
+            ledger
+                .set_verdict(&fid, v, None)
+                .map_err(PipelineError::Io)?;
+            ledger
+                .set_revalidated(&fid, &fiora_core::util::now_iso())
+                .map_err(PipelineError::Io)?;
+            // 复核推翻的发现不能再撑着一条链：引用它的链标失效（不删，留审计轨迹）。
+            if flipped_to_fp {
+                let n = ledger
+                    .revalidate_chains_for(&fid, "复核推翻（false-positive）")
+                    .map_err(PipelineError::Io)?;
+                if n > 0 {
+                    eprintln!("process: {n} 条链因 {fid} 被复核推翻而失效");
+                }
+            }
             count += 1;
         }
     }
@@ -451,6 +560,8 @@ fn run_triage(
         system_prompt: None,
         timeout: None,
         tools: None,
+        json_schema: None,
+        force_schema_from_start: false,
     };
     if let Ok(out) = runner.run(root, &req) {
         if let Ok(items) =
@@ -615,12 +726,13 @@ fn judge_batch(
     let prompt = load_or_default(
         prompts_dir,
         "judge",
-        &judge_prompt(
+        &judge_prompt_with(
             info_md,
             tech_tags,
             &batch_context,
             &cfg.severity_scope,
             ctx.hunt_memo,
+            prompts_dir,
         ),
     );
     let mut agent = agent_prov(
@@ -642,6 +754,9 @@ fn judge_batch(
         system_prompt: None,
         timeout: None,
         tools: None,
+        // 解码期保证合法 JSON：括号/层级错位从根上消失（见 assets/pi/json-schema.mjs）
+        json_schema: Some(crate::verdict::judge_output_schema()),
+        force_schema_from_start: false,
     };
     let outcome = runner.run(root, &req)?;
     part.cost.merge(&outcome.cost);
@@ -661,6 +776,7 @@ fn judge_batch(
             };
             let repair = PiRequest {
                 prompt,
+                force_schema_from_start: true,
                 ..req.clone()
             };
             let fixed = runner.run(root, &repair)?;
@@ -692,6 +808,7 @@ fn judge_batch(
             .join("; ");
         let repair = PiRequest {
             prompt: contract_repair_prompt(&req.prompt, &errors, &outcome.text),
+            force_schema_from_start: true,
             ..req.clone()
         };
         let fixed = runner.run(root, &repair)?;
@@ -709,28 +826,32 @@ fn judge_batch(
     part.refusals = output.refusals.len();
 
     for (rel, _cands) in batch {
-        ledger
-            .append_analysis(
-                rel,
-                fiora_core::AnalysisEntry {
-                    run_id: run_id.to_string(),
-                    agent: agent.clone(),
-                    at: fiora_core::util::now_iso(),
-                    summary: format!("{} finding(s) this pass", ids.len()),
-                    finding_ids: ids.clone(),
-                    refused: Some(!output.refusals.is_empty()),
-                    refusal_note: if output.refusals.is_empty() {
-                        None
-                    } else {
-                        Some(output.refusals.join("; "))
+        // 租约可能在本批判定期间被别的进程偷走（TTL 过期 + 对方 claim）：
+        // 那时本批的结论已过期，不落账、不覆盖对方的状态。
+        if ledger.is_leased_by(rel, run_id)? {
+            ledger
+                .append_analysis(
+                    rel,
+                    fiora_core::AnalysisEntry {
+                        run_id: run_id.to_string(),
+                        agent: agent.clone(),
+                        at: fiora_core::util::now_iso(),
+                        summary: format!("{} finding(s) this pass", ids.len()),
+                        finding_ids: ids.clone(),
+                        refused: Some(!output.refusals.is_empty()),
+                        refusal_note: if output.refusals.is_empty() {
+                            None
+                        } else {
+                            Some(output.refusals.join("; "))
+                        },
                     },
-                },
-            )
-            .map_err(PipelineError::Io)?;
-        ledger
-            .complete(rel, FileStatus::Analyzed)
-            .map_err(PipelineError::Io)?;
-        part.files += 1;
+                )
+                .map_err(PipelineError::Io)?;
+            ledger
+                .complete(rel, FileStatus::Analyzed)
+                .map_err(PipelineError::Io)?;
+            part.files += 1;
+        }
     }
 
     ledger

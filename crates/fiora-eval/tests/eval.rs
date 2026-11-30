@@ -9,6 +9,7 @@ fn finding(file: &str, category: &str, sink: &str, tp: bool) -> Finding {
         slug: category.to_string(),
         title: format!("{category} at {file}"),
         severity: Severity::High,
+        severity_source: fiora_core::SeveritySource::Judge,
         category: category.to_string(),
         file: file.to_string(),
         line: 1,
@@ -44,6 +45,9 @@ fn finding(file: &str, category: &str, sink: &str, tp: bool) -> Finding {
         chain_ids: vec![],
         agent: None,
         verification: None,
+        verification_history: vec![],
+        revalidated_at: None,
+        reach_tier: None,
     }
 }
 

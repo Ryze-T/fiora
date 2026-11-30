@@ -219,6 +219,7 @@ mod tests {
             surface: vec![],
             method_notes: vec![],
             cost_summary: None,
+            diff: None,
         }
     }
 
@@ -228,6 +229,7 @@ mod tests {
             slug: cat.into(),
             title: format!("{cat} finding"),
             severity: sev,
+            severity_source: fiora_core::SeveritySource::Judge,
             category: cat.into(),
             file: "a.go".into(),
             line,
@@ -245,6 +247,9 @@ mod tests {
             chain_ids: vec![],
             agent: None,
             verification: None,
+            verification_history: vec![],
+            revalidated_at: None,
+            reach_tier: None,
         }
     }
 

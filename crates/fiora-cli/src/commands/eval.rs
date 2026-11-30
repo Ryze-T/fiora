@@ -7,6 +7,49 @@ use fiora_core::Ledger;
 
 use crate::support::run_totals;
 
+/// 清掉案例的运行时状态（账本 / 会话 / 报告 / 缓存），保留源码与 `config.json`、`rules/`。
+/// `config.json` 与项目级规则是案例源码的一部分（团队共享的模型档位/规则），不清。
+fn reset_case_state(root: &Path) -> Result<(), String> {
+    let base = root.join(".fiora");
+    if base.exists() {
+        for sub in [
+            "files",
+            "findings",
+            "chains",
+            "evidence",
+            "runs",
+            "sessions",
+            "cache",
+            "diffs",
+            "rules-draft",
+        ] {
+            let p = base.join(sub);
+            if p.exists() {
+                std::fs::remove_dir_all(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+            }
+        }
+        for f in [
+            "audit-meta.json",
+            "tech.json",
+            "surface.json",
+            "hunt.md",
+            "hunt.json",
+            "profile.json",
+            "compose-log.md",
+        ] {
+            let p = base.join(f);
+            if p.exists() {
+                std::fs::remove_file(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+            }
+        }
+    }
+    let report = root.join("fiora-report");
+    if report.exists() {
+        std::fs::remove_dir_all(&report).map_err(|e| format!("{}: {e}", report.display()))?;
+    }
+    Ok(())
+}
+
 /// 成本口径：网关不回报金额时（cost=0 但确实消耗了 token）打印 n/a，
 /// 不要把「没记账」写成「零成本」——那是把缺数据伪装成好消息。
 fn fmt_cost(cost: f64, tokens: u64) -> String {
@@ -57,6 +100,10 @@ pub(crate) fn cmd_eval(
     for (case_dir, case) in &cases {
         let root = case_dir.join("repo");
         println!("-- case: {} --", case.name);
+        // 每个案例从空账本开始：`corpus/*/repo/.fiora` 被 gitignore，本地会一直留着
+        // 上一次的状态。不清理的话已 analyzed 的文件直接跳过判定，eval 测的是旧结论
+        // （实测：一次「recall 36/36」其实一个判定批次都没跑）。
+        reset_case_state(&root)?;
         super::pipeline::cmd_scan(&root)?;
 
         // 下限门禁：规则通道候选 vs 基准（确定性、零模型）

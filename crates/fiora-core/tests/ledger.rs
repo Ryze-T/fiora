@@ -30,6 +30,7 @@ fn finding(title: &str) -> Finding {
         slug: "sqli".to_string(),
         title: title.to_string(),
         severity: Severity::High,
+        severity_source: fiora_core::SeveritySource::Judge,
         category: "sqli".to_string(),
         file: "api/login.go".to_string(),
         line: 10,
@@ -47,6 +48,9 @@ fn finding(title: &str) -> Finding {
         chain_ids: vec![],
         agent: None,
         verification: None,
+        verification_history: vec![],
+        revalidated_at: None,
+        reach_tier: None,
     }
 }
 
@@ -614,11 +618,269 @@ fn finding_severity_can_be_corrected_after_verification() {
     ledger.upsert_finding(f).unwrap();
 
     let updated = ledger
-        .set_finding_severity("sev-1", Severity::Medium)
+        .set_finding_severity(
+            "sev-1",
+            Severity::Medium,
+            fiora_core::SeveritySource::Verify,
+        )
         .unwrap()
         .expect("finding exists");
     assert_eq!(updated.severity, Severity::Medium);
     let reloaded = ledger.load_finding("sev-1").unwrap().unwrap();
     assert_eq!(reloaded.severity, Severity::Medium, "校正要落盘");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn upsert_fills_impact_and_unions_preconditions() {
+    let (_d, ledger) = setup();
+    let mut first = finding("首轮：high 范围精简落账");
+    first.impact = None;
+    first.preconditions = vec![];
+    ledger.upsert_finding(first).unwrap();
+
+    let mut second = finding("重跑：补全影响分析");
+    second.impact = Some("攻击者可拖库".into());
+    second.preconditions = vec!["默认可打".into(), "默认可打".into(), "端口可达".into()];
+    ledger.upsert_finding(second).unwrap();
+
+    let merged = ledger
+        .load_finding(&finding_id("sqli", "db.Raw", "dao.QueryUser"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        merged.impact.as_deref(),
+        Some("攻击者可拖库"),
+        "缺失的影响分析必须被填入"
+    );
+    assert_eq!(
+        merged.preconditions,
+        vec!["默认可打", "端口可达"],
+        "前置条件并集且去重"
+    );
+    // 已有值不被覆盖（additive-only）
+    let mut third = finding("第三次");
+    third.impact = Some("另一个模型的不同措辞".into());
+    ledger.upsert_finding(third).unwrap();
+    let merged = ledger
+        .load_finding(&finding_id("sqli", "db.Raw", "dao.QueryUser"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(merged.impact.as_deref(), Some("攻击者可拖库"));
+}
+
+#[test]
+fn claim_covers_the_requeue_pool_and_release_batch_returns_files() {
+    let (_d, ledger) = setup();
+    ledger.init_file("a.go").unwrap();
+    ledger
+        .merge_candidates("a.go", vec![candidate("sqli-sprintf-into-where", 10)])
+        .unwrap();
+    // 模拟一次拒答：analyzed + 最新一条是拒答且无发现 → 复跑池
+    ledger
+        .append_analysis(
+            "a.go",
+            AnalysisEntry {
+                run_id: "run-old".into(),
+                agent: analysis("run-old", "x").agent,
+                at: "t".into(),
+                summary: "0 finding(s) this pass".into(),
+                finding_ids: vec![],
+                refused: Some(true),
+                refusal_note: Some("output is not JSON".into()),
+            },
+        )
+        .unwrap();
+    ledger.complete("a.go", FileStatus::Analyzed).unwrap();
+    assert_eq!(
+        ledger.pending().unwrap(),
+        vec!["a.go"],
+        "复跑池文件应在待判队列"
+    );
+
+    let (claimed, _) = ledger
+        .claim(&["a.go".to_string()], "run-1", Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(
+        claimed,
+        vec!["a.go"],
+        "复跑池文件必须可被认领（与 pending 同口径）"
+    );
+
+    // 判定中途失败：release_batch 立刻放回待判池，不必等 TTL 过期
+    ledger
+        .release_batch(&["a.go".to_string()], "run-1")
+        .unwrap();
+    assert_eq!(ledger.pending().unwrap(), vec!["a.go"]);
+    // 不是本 run 持有的文件不受影响
+    ledger
+        .claim(&["a.go".to_string()], "run-2", Duration::from_secs(60))
+        .unwrap();
+    ledger
+        .release_batch(&["a.go".to_string()], "run-1")
+        .unwrap();
+    assert!(ledger.pending().unwrap().is_empty(), "别人的租约不能被释放");
+}
+
+#[test]
+fn id_listings_see_new_entries_without_rescanning() {
+    let (_d, ledger) = setup();
+    assert!(
+        ledger.list_finding_ids().unwrap().is_empty(),
+        "首次扫描：空"
+    );
+    let f = finding("缓存后新增");
+    ledger.upsert_finding(f).unwrap();
+    let ids = ledger.list_finding_ids().unwrap();
+    assert_eq!(ids.len(), 1, "新 id 必须出现在清单里，不能被空缓存藏掉");
+    // 磁盘上确实有这个文件（缓存没有替代持久化）
+    assert!(ledger
+        .base_dir()
+        .join("findings")
+        .join(format!("{}.json", ids[0]))
+        .exists());
+    // 失效后重新从磁盘读，结果一致
+    ledger.invalidate_cache();
+    assert_eq!(ledger.list_finding_ids().unwrap(), ids);
+}
+
+#[test]
+fn partial_cache_does_not_hide_on_disk_entries() {
+    let (_d, ledger) = setup();
+    for f in ["a.go", "b.go", "c.go"] {
+        ledger.init_file(f).unwrap();
+    }
+    // 只碰一条，让缓存处于「非空但不完整」状态
+    ledger.load_file("a.go").unwrap();
+    let mut files = ledger.list_files().unwrap();
+    files.sort();
+    assert_eq!(
+        files,
+        vec!["a.go", "b.go", "c.go"],
+        "部分缓存不得藏掉磁盘上的其余条目"
+    );
+}
+
+#[test]
+fn severity_follows_the_most_authoritative_source() {
+    let (_d, ledger) = setup();
+    ledger.upsert_finding(finding("首次判定")).unwrap();
+    let id = finding_id("sqli", "db.Raw", "dao.QueryUser");
+
+    // 复核可以把 judge 的级别改掉
+    ledger
+        .set_finding_severity(
+            &id,
+            Severity::Critical,
+            fiora_core::SeveritySource::Revalidate,
+        )
+        .unwrap();
+    assert_eq!(
+        ledger.load_finding(&id).unwrap().unwrap().severity,
+        Severity::Critical
+    );
+
+    // 实测（最高优先级）可以再改
+    ledger
+        .set_finding_severity(&id, Severity::Medium, fiora_core::SeveritySource::Verify)
+        .unwrap();
+    assert_eq!(
+        ledger.load_finding(&id).unwrap().unwrap().severity,
+        Severity::Medium
+    );
+
+    // 但复核不能再覆盖实测结论
+    ledger
+        .set_finding_severity(
+            &id,
+            Severity::Critical,
+            fiora_core::SeveritySource::Revalidate,
+        )
+        .unwrap();
+    assert_eq!(
+        ledger.load_finding(&id).unwrap().unwrap().severity,
+        Severity::Medium,
+        "低优先级来源不得覆盖实测"
+    );
+}
+
+#[test]
+fn chains_break_when_a_step_is_refuted() {
+    let (_d, ledger) = setup();
+    let a = finding("链环 A");
+    let mut b = finding("链环 B");
+    b.id = finding_id("ssrf", "http.Get", "proxy");
+    ledger.upsert_finding(a.clone()).unwrap();
+    ledger.upsert_finding(b.clone()).unwrap();
+    ledger
+        .upsert_chain(fiora_core::Chain {
+            id: "ch-1".into(),
+            title: "A → B".into(),
+            pattern: fiora_core::ChainPattern::Dataflow,
+            steps: vec![
+                fiora_core::ChainStep {
+                    finding_id: a.id.clone(),
+                    note: String::new(),
+                },
+                fiora_core::ChainStep {
+                    finding_id: b.id.clone(),
+                    note: String::new(),
+                },
+            ],
+            impact: "i".into(),
+            severity: Severity::High,
+            broken_by: None,
+        })
+        .unwrap();
+
+    let n = ledger.revalidate_chains_for(&b.id, "复核推翻").unwrap();
+    assert_eq!(n, 1);
+    let ch = ledger.load_chain("ch-1").unwrap().unwrap();
+    assert_eq!(
+        ch.broken_by.as_deref(),
+        Some(format!("{}: 复核推翻", b.id).as_str())
+    );
+    // 幂等：已失效的链不重复标
+    assert_eq!(ledger.revalidate_chains_for(&b.id, "再来").unwrap(), 0);
+    // 不在链里的发现不影响链
+    assert_eq!(ledger.revalidate_chains_for("ghost", "x").unwrap(), 0);
+}
+
+#[test]
+fn verification_records_append_instead_of_overwriting() {
+    let (_d, ledger) = setup();
+    ledger.upsert_finding(finding("待验证")).unwrap();
+    let id = finding_id("sqli", "db.Raw", "dao.QueryUser");
+    let v = |method: &str, at: &str| fiora_core::Verification {
+        method: method.into(),
+        pre_state: "-".into(),
+        post_state: "-".into(),
+        verdict: "confirmed".into(),
+        at: at.into(),
+        notes: String::new(),
+    };
+    ledger.set_verification(&id, v("code-proof", "t1")).unwrap();
+    ledger
+        .set_verification(&id, v("trigger-prove", "t2"))
+        .unwrap();
+    ledger.set_verification(&id, v("live-prove", "t3")).unwrap();
+    let f = ledger.load_finding(&id).unwrap().unwrap();
+    assert_eq!(
+        f.verification.as_ref().unwrap().method,
+        "live-prove",
+        "最新一条在前"
+    );
+    assert_eq!(
+        f.verification_history
+            .iter()
+            .map(|v| v.method.as_str())
+            .collect::<Vec<_>>(),
+        vec!["code-proof", "trigger-prove"],
+        "旧记录追加保留，不被冲掉"
+    );
+    // 幂等：同一结论重复回填不产生新历史
+    let before = f.verification_history.len();
+    ledger.set_verification(&id, v("live-prove", "t3")).unwrap();
+    let f = ledger.load_finding(&id).unwrap().unwrap();
+    assert_eq!(f.verification_history.len(), before);
 }

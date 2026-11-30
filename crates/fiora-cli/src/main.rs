@@ -1,7 +1,7 @@
 //! fiora CLI — 入口只做三件事：解析契约（clap）、分发命令、统一错误出口。
 //! 命令实现按组拆分在 `commands/` 下（开源可读性 / 二次开发友好）。
 //!
-//! Pipeline: scan -> evidence -> process -> chain -> report (`fiora run`)。
+//! Pipeline: scan -> evidence -> process -> compose -> report (`fiora run`)。
 
 mod commands;
 mod runtime;
@@ -50,7 +50,7 @@ enum Cmd {
         #[arg(long)]
         api: Option<String>,
     },
-    /// 全流水线：scan -> evidence -> process -> chain -> report
+    /// 全流水线：scan -> evidence -> process -> compose -> report
     Run {
         #[arg(long, default_value = ".")]
         root: PathBuf,
@@ -73,6 +73,9 @@ enum Cmd {
         /// 探索会话预算（专家覆盖：默认自动=全量覆盖）
         #[arg(long)]
         explore: Option<usize>,
+        /// 只跑免费阶段并估算模型会话规模，不调任何模型
+        #[arg(long)]
+        dry_run: bool,
     },
     /// L1：规则通道候选生成（免费、确定性）
     Scan {
@@ -128,11 +131,6 @@ enum Cmd {
         #[arg(long)]
         max_cost_usd: Option<f64>,
     },
-    /// 把真阳性发现拼接成漏洞利用链
-    Chain {
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-    },
     /// 生成单文件 HTML 审计报告（离线可交付）
     Report {
         #[arg(long, default_value = ".")]
@@ -148,6 +146,9 @@ enum Cmd {
         /// CI 门禁：存在 >= 该严重度的发现则以退出码 1 失败（high|medium|low|all）
         #[arg(long)]
         fail_on: Option<String>,
+        /// 与同目录上一份 report.json 对比，在执行摘要里展示变化（新增/升级/降级/已解决/移除）
+        #[arg(long)]
+        diff: bool,
     },
     /// 验证组：确定性差分（diff）+ Agent 验证结论回填（record）
     /// 环境启动/动态执行验证由工作台 Agent（pi/dsh）负责，不在此列
@@ -390,6 +391,7 @@ fn main() {
             no_ai,
             severity,
             explore,
+            dry_run,
         } => commands::pipeline::cmd_run(
             &root,
             profile.as_deref(),
@@ -399,6 +401,7 @@ fn main() {
             no_ai,
             &severity,
             explore,
+            dry_run,
         ),
         Cmd::Compose {
             root,
@@ -413,7 +416,7 @@ fn main() {
             model,
             thinking,
             jobs,
-        } => commands::agent::cmd_explore(&root, budget, rounds, model, &thinking, jobs),
+        } => commands::explore::cmd_explore(&root, budget, rounds, model, &thinking, jobs),
         Cmd::Evidence { root } => commands::pipeline::cmd_evidence(&root),
         Cmd::Process {
             root,
@@ -436,11 +439,10 @@ fn main() {
             max_cost_usd,
             &severity,
         ),
-        Cmd::Chain { root } => commands::pipeline::cmd_chain(&root),
-        Cmd::DraftRules { root, model } => commands::agent::cmd_draft_rules(&root, model),
-        Cmd::Localize { root, model } => commands::agent::cmd_localize(&root, model),
-        Cmd::Enrich { root, model } => commands::agent::cmd_enrich(&root, model),
-        Cmd::Refine { root, model } => commands::agent::cmd_refine(&root, model),
+        Cmd::DraftRules { root, model } => commands::draft_rules::cmd_draft_rules(&root, model),
+        Cmd::Localize { root, model } => commands::rewrite::cmd_localize(&root, model),
+        Cmd::Enrich { root, model } => commands::rewrite::cmd_enrich(&root, model),
+        Cmd::Refine { root, model } => commands::rewrite::cmd_refine(&root, model),
         Cmd::Verify { cmd } => match cmd {
             VerifyCmd::Diff {
                 root,
@@ -490,12 +492,14 @@ fn main() {
             severity,
             sarif,
             fail_on,
+            diff,
         } => commands::report::cmd_report(
             &root,
             out.as_deref(),
             &severity,
             sarif.as_deref(),
             fail_on.as_deref(),
+            diff,
         ),
         Cmd::Trace { id, root, json } => commands::trace::cmd_trace(&root, &id, json),
         Cmd::Models { root, json } => commands::status::cmd_models(&root, json),
@@ -512,7 +516,7 @@ fn main() {
             root,
             model,
             refresh,
-        } => commands::agent::cmd_profile(&root, model, refresh),
+        } => commands::profile::cmd_profile(&root, model, refresh),
         Cmd::Status { root } => commands::status::cmd_status(&root),
         Cmd::Family {
             root,

@@ -87,6 +87,14 @@ pub struct Ledger {
     base: PathBuf,
     /// Serializes read-modify-write records (run cost) across in-process workers.
     rmw_lock: std::sync::Mutex<()>,
+    /// 进程内缓存：`pending()` / `list_finding_ids()` / 报告覆盖率统计每次都全仓
+    /// 遍历目录逐个读 JSON，6k 文件仓库一轮 run 要读十几遍。缓存只在单进程内有效
+    /// （跨进程一致性仍由磁盘 + 租约保证），写路径同时更新缓存与磁盘。
+    file_cache: std::sync::Mutex<std::collections::HashMap<String, Option<FileRecord>>>,
+    finding_cache: std::sync::Mutex<std::collections::HashMap<String, Option<Finding>>>,
+    /// 每个集合完整加载过的 id 集（`files` / `findings` / `chains`）。
+    ids_cache:
+        std::sync::Mutex<std::collections::HashMap<String, std::collections::BTreeSet<String>>>,
 }
 
 impl Ledger {
@@ -98,7 +106,18 @@ impl Ledger {
         Ok(Ledger {
             base,
             rmw_lock: std::sync::Mutex::new(()),
+            file_cache: Default::default(),
+            finding_cache: Default::default(),
+            ids_cache: Default::default(),
         })
+    }
+
+    /// 丢弃进程内缓存（下一次读重新走磁盘）。跨进程场景下另一个 `fiora` 改了账本、
+    /// 本进程需要看到最新状态时调用。
+    pub fn invalidate_cache(&self) {
+        self.file_cache.lock().unwrap().clear();
+        self.finding_cache.lock().unwrap().clear();
+        self.ids_cache.lock().unwrap().clear();
     }
 
     /// Base dir of the ledger (`.../.fiora`).
@@ -113,11 +132,25 @@ impl Ledger {
     }
 
     pub fn load_file(&self, rel: &str) -> io::Result<Option<FileRecord>> {
-        read_json(&self.file_path(rel))
+        if let Some(hit) = self.file_cache.lock().unwrap().get(rel) {
+            return Ok(hit.clone());
+        }
+        let rec = read_json(&self.file_path(rel))?;
+        self.file_cache
+            .lock()
+            .unwrap()
+            .insert(rel.to_string(), rec.clone());
+        Ok(rec)
     }
 
     pub fn save_file(&self, rec: &FileRecord) -> io::Result<()> {
-        write_json(&self.file_path(&rec.path), rec)
+        write_json(&self.file_path(&rec.path), rec)?;
+        self.file_cache
+            .lock()
+            .unwrap()
+            .insert(rec.path.clone(), Some(rec.clone()));
+        self.note_id("files", &rec.path);
+        Ok(())
     }
 
     /// Create the file record if missing; existing collections are never clobbered.
@@ -243,15 +276,32 @@ impl Ledger {
     }
 
     pub fn load_finding(&self, id: &str) -> io::Result<Option<Finding>> {
-        read_json(&self.finding_path(id))
+        if let Some(hit) = self.finding_cache.lock().unwrap().get(id) {
+            return Ok(hit.clone());
+        }
+        let f = read_json(&self.finding_path(id))?;
+        self.finding_cache
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), f.clone());
+        Ok(f)
+    }
+
+    fn write_finding(&self, f: &Finding) -> io::Result<()> {
+        write_json(&self.finding_path(&f.id), f)?;
+        self.finding_cache
+            .lock()
+            .unwrap()
+            .insert(f.id.clone(), Some(f.clone()));
+        self.note_id("findings", &f.id);
+        Ok(())
     }
 
     /// Additive upsert: same id merges — missing Option fields are filled from
     /// the incoming finding, existing values are never overwritten; chain ids
     /// union. Re-running with a different model = strict improvement (P4).
     pub fn upsert_finding(&self, f: Finding) -> io::Result<Finding> {
-        let path = self.finding_path(&f.id);
-        match read_json::<Finding>(&path)? {
+        match self.load_finding(&f.id)? {
             Some(mut existing) => {
                 if existing.data_flow.is_none() {
                     existing.data_flow = f.data_flow;
@@ -268,16 +318,27 @@ impl Ledger {
                 if existing.agent.is_none() {
                     existing.agent = f.agent;
                 }
+                // 影响分析与前置条件是报告的一等区块（两轴定级的可达性轴）：
+                // 首轮按 high 范围精简落账、后续 enrich/重跑补全时必须能填进来，
+                // 否则新写的影响分析被静默丢弃。前置条件按条并集（同一条不重复）。
+                if existing.impact.as_deref().is_none_or(str::is_empty) {
+                    existing.impact = f.impact;
+                }
+                for p in &f.preconditions {
+                    if !existing.preconditions.contains(p) {
+                        existing.preconditions.push(p.clone());
+                    }
+                }
                 for cid in f.chain_ids {
                     if !existing.chain_ids.contains(&cid) {
                         existing.chain_ids.push(cid);
                     }
                 }
-                write_json(&path, &existing)?;
+                self.write_finding(&existing)?;
                 Ok(existing)
             }
             None => {
-                write_json(&path, &f)?;
+                self.write_finding(&f)?;
                 Ok(f)
             }
         }
@@ -338,7 +399,7 @@ impl Ledger {
                         v.rebuttals.notes = n.to_string();
                     }
                 }
-                write_json(&path, &f)?;
+                self.write_finding(&f)?;
                 Ok(Some(f))
             }
             None => Ok(None),
@@ -347,12 +408,23 @@ impl Ledger {
 
     /// Explicit verdict update — revalidation is an UPDATE operation and may
     /// flip a verdict (unlike ordinary merge, which is additive-only).
-    pub fn set_verdict(&self, id: &str, verdict: Verdict) -> io::Result<Option<Finding>> {
-        let path = self.finding_path(id);
-        match read_json::<Finding>(&path)? {
+    /// 复核同时可以校正严重度（`severity` 有值时），来源记为 `revalidate`。
+    pub fn set_verdict(
+        &self,
+        id: &str,
+        verdict: Verdict,
+        severity: Option<crate::types::Severity>,
+    ) -> io::Result<Option<Finding>> {
+        match self.load_finding(id)? {
             Some(mut f) => {
                 f.verdict = Some(verdict);
-                write_json(&path, &f)?;
+                if let Some(sev) = severity {
+                    if crate::types::SeveritySource::Revalidate >= f.severity_source {
+                        f.severity = sev;
+                        f.severity_source = crate::types::SeveritySource::Revalidate;
+                    }
+                }
+                self.write_finding(&f)?;
                 Ok(Some(f))
             }
             None => Ok(None),
@@ -360,33 +432,57 @@ impl Ledger {
     }
 
     /// Explicit verification update (L4) — verification is an UPDATE operation.
+    /// 写入验证结论：最新一条进 `verification`，旧值**追加**进
+    /// `verification_history`（不覆盖）。同一时间戳 + 同一结论的重复回填幂等。
     pub fn set_verification(
         &self,
         id: &str,
         verification: Verification,
     ) -> io::Result<Option<Finding>> {
-        let path = self.finding_path(id);
-        match read_json::<Finding>(&path)? {
+        match self.load_finding(id)? {
             Some(mut f) => {
+                if f.verification.as_ref() == Some(&verification) {
+                    return Ok(Some(f));
+                }
+                if let Some(prev) = f.verification.take() {
+                    f.verification_history.push(prev);
+                }
                 f.verification = Some(verification);
-                write_json(&path, &f)?;
+                self.write_finding(&f)?;
                 Ok(Some(f))
             }
             None => Ok(None),
         }
     }
 
-    /// 按验证结论校正严重度（verify record 的 --severity 入口）。
+    /// 标记对抗性复核完成（`process` 重跑据此跳过已复核的发现）。
+    pub fn set_revalidated(&self, id: &str, at: &str) -> io::Result<Option<Finding>> {
+        let path = self.finding_path(id);
+        match read_json::<Finding>(&path)? {
+            Some(mut f) => {
+                f.revalidated_at = Some(at.to_string());
+                self.write_finding(&f)?;
+                Ok(Some(f))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// 按更高优先级来源校正严重度。`source` 不高于当前来源时**不覆盖**
+    /// （返回原记录）：实测 > 复核 > 判定，同级保持首次结论。
     pub fn set_finding_severity(
         &self,
         id: &str,
         severity: crate::types::Severity,
+        source: crate::types::SeveritySource,
     ) -> io::Result<Option<Finding>> {
-        let path = self.finding_path(id);
-        match read_json::<Finding>(&path)? {
+        match self.load_finding(id)? {
             Some(mut f) => {
-                f.severity = severity;
-                write_json(&path, &f)?;
+                if source >= f.severity_source {
+                    f.severity = severity;
+                    f.severity_source = source;
+                    self.write_finding(&f)?;
+                }
                 Ok(Some(f))
             }
             None => Ok(None),
@@ -401,7 +497,7 @@ impl Ledger {
                 if !f.chain_ids.iter().any(|c| c == chain_id) {
                     f.chain_ids.push(chain_id.to_string());
                 }
-                write_json(&path, &f)?;
+                self.write_finding(&f)?;
                 Ok(Some(f))
             }
             None => Ok(None),
@@ -420,7 +516,26 @@ impl Ledger {
 
     pub fn upsert_chain(&self, c: Chain) -> io::Result<Chain> {
         write_json(&self.chain_path(&c.id), &c)?;
+        self.note_id("chains", &c.id);
         Ok(c)
+    }
+
+    /// 复核/实测推翻某条发现后校验链：步骤里含 FP / disproved 的链标 `broken_by`。
+    /// 返回被标失效的链数。已失效的链不重复标。
+    pub fn revalidate_chains_for(&self, finding_id: &str, reason: &str) -> io::Result<usize> {
+        let mut broken = 0;
+        for cid in self.list_chain_ids()? {
+            let Some(mut c) = self.load_chain(&cid)? else {
+                continue;
+            };
+            if c.broken_by.is_some() || !c.steps.iter().any(|s| s.finding_id == finding_id) {
+                continue;
+            }
+            c.broken_by = Some(format!("{finding_id}: {reason}"));
+            self.upsert_chain(c)?;
+            broken += 1;
+        }
+        Ok(broken)
     }
 
     pub fn list_chain_ids(&self) -> io::Result<Vec<String>> {
@@ -473,11 +588,34 @@ impl Ledger {
         )
     }
 
+    /// 集合的 id 清单。首次扫目录并把**完整** id 集记入 `ids_cache`；之后由它
+    /// 回答，新 id 写入时同步加入。缓存非空但未完整加载时不能用它回答（会把
+    /// 磁盘上其余条目藏掉），所以只有 `complete` 标记为真才信任。
     fn list_ids(&self, sub: &str) -> io::Result<Vec<String>> {
-        Ok(crate::fsutil::list_files(&self.base.join(sub), &["json"])?
+        {
+            let ids = self.ids_cache.lock().unwrap();
+            if let Some(set) = ids.get(sub) {
+                return Ok(set.iter().cloned().collect());
+            }
+        }
+        let mut list: Vec<String> = crate::fsutil::list_files(&self.base.join(sub), &["json"])?
             .into_iter()
             .map(|(rel, _)| rel.trim_end_matches(".json").to_string())
-            .collect())
+            .collect();
+        list.sort();
+        self.ids_cache
+            .lock()
+            .unwrap()
+            .insert(sub.to_string(), list.iter().cloned().collect());
+        Ok(list)
+    }
+
+    /// 新 id 入账时同步进 id 集（`list_ids` 之后不必再扫目录）。
+    fn note_id(&self, sub: &str, id: &str) {
+        let mut ids = self.ids_cache.lock().unwrap();
+        if let Some(set) = ids.get_mut(sub) {
+            set.insert(id.to_string());
+        }
     }
 
     /// Pending = status pending AND not leased. This is the resume point.
@@ -490,28 +628,38 @@ impl Ledger {
         let mut out = Vec::new();
         for rel in self.list_files()? {
             if let Some(rec) = self.load_file(&rel)? {
-                if rec.status == FileStatus::Pending && !rec.is_locked(now) {
+                if self.is_claimable(&rec, now) {
                     out.push(rel);
-                    continue;
-                }
-                if rec.status == FileStatus::Analyzed && !rec.candidates.is_empty() {
-                    // 只看最新条目：旧拒答已被后续成功裁决覆盖时不得重复入审
-                    let never_adjudicated = rec
-                        .analysis_history
-                        .last()
-                        .map(|h| h.refused == Some(true) && h.finding_ids.is_empty())
-                        .unwrap_or(false);
-                    if never_adjudicated && !rec.is_locked(now) {
-                        out.push(rel);
-                    }
                 }
             }
         }
         Ok(out)
     }
 
+    /// 与 `pending()` 同一判定：Pending 且未被租走，或复跑池（最新一条分析
+    /// 是拒答且无发现）且未被租走。
+    fn is_claimable(&self, rec: &FileRecord, now: u64) -> bool {
+        if rec.is_locked(now) {
+            return false;
+        }
+        if rec.status == FileStatus::Pending {
+            return true;
+        }
+        // 只看最新条目：旧拒答已被后续成功裁决覆盖时不得重复入审
+        rec.status == FileStatus::Analyzed
+            && !rec.candidates.is_empty()
+            && rec
+                .analysis_history
+                .last()
+                .map(|h| h.refused == Some(true) && h.finding_ids.is_empty())
+                .unwrap_or(false)
+    }
+
     /// Claim pending files for `run_id` under a TTL lease. Already leased or
     /// non-pending files are skipped (multi-worker safe on one host).
+    ///
+    /// 与 [`Ledger::pending`] 同口径：复跑池里的文件（`analyzed` 但从未被裁决）
+    /// 也要能被认领，否则流水线取到了却认领不到，永远空转。
     pub fn claim(
         &self,
         rel_paths: &[String],
@@ -523,7 +671,7 @@ impl Ledger {
         let mut skipped = Vec::new();
         for rel in rel_paths {
             match self.load_file(rel)? {
-                Some(mut rec) if rec.status == FileStatus::Pending && !rec.is_locked(now_ms()) => {
+                Some(mut rec) if self.is_claimable(&rec, now_ms()) => {
                     rec.locked_by_run_id = Some(run_id.to_string());
                     rec.lease_expires_at = Some(expires);
                     self.save_file(&rec)?;
@@ -542,6 +690,22 @@ impl Ledger {
             if let Some(mut rec) = self.load_file(rel)? {
                 if rec.locked_by_run_id.as_deref() == Some(run_id) {
                     rec.lease_expires_at = Some(expires);
+                    self.save_file(&rec)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Release a batch whose judging did not finish (error / budget stop):
+    /// the files go straight back to the pending pool instead of waiting out
+    /// the lease. Only touches files still held by `run_id`.
+    pub fn release_batch(&self, rel_paths: &[String], run_id: &str) -> io::Result<()> {
+        for rel in rel_paths {
+            if let Some(mut rec) = self.load_file(rel)? {
+                if rec.locked_by_run_id.as_deref() == Some(run_id) {
+                    rec.locked_by_run_id = None;
+                    rec.lease_expires_at = None;
                     self.save_file(&rec)?;
                 }
             }
@@ -575,5 +739,12 @@ impl Ledger {
             }
         }
         Ok(released)
+    }
+
+    /// 本 run 是否仍持有 `rel` 的有效租约（判定落账前的归属校验）。
+    pub fn is_leased_by(&self, rel: &str, run_id: &str) -> io::Result<bool> {
+        Ok(self.load_file(rel)?.is_some_and(|rec| {
+            rec.locked_by_run_id.as_deref() == Some(run_id) && rec.is_locked(now_ms())
+        }))
     }
 }

@@ -22,6 +22,7 @@ fn finding(
         slug: category.into(),
         title: title.into(),
         severity: sev,
+        severity_source: fiora_core::SeveritySource::Judge,
         category: category.into(),
         file: "api/vuln.go".into(),
         line: 12,
@@ -66,13 +67,16 @@ fn finding(
             cost: None,
         }),
         verification: Some(fiora_core::Verification {
-            method: "live-prove (canary 差分)".into(),
+            method: "live-prove".into(),
             pre_state: "static".into(),
             post_state: "confirmed".into(),
             verdict: "confirmed".into(),
             at: "2026-02-03".into(),
             notes: "canary 命中".into(),
         }),
+        revalidated_at: None,
+        reach_tier: None,
+        verification_history: vec![],
     }
 }
 
@@ -160,11 +164,11 @@ fn sample() -> ReportData {
         },
         findings,
         cost_summary: None,
+        diff: None,
         chains: vec![Chain {
             id: "ch1".into(),
             title: "SSRF → 写文件 → RCE".into(),
             pattern: ChainPattern::Stacking,
-            reach: Default::default(),
             steps: vec![
                 ChainStep {
                     finding_id: "f2".into(),
@@ -177,6 +181,7 @@ fn sample() -> ReportData {
             ],
             impact: "远程代码执行".into(),
             severity: Severity::Critical,
+            broken_by: None,
         }],
         evidence: vec![evidence_for("f1"), evidence_for("f2"), evidence_for("f3")],
         coverage: Coverage {
@@ -374,4 +379,148 @@ fn report_is_offline_with_zero_external_resources() {
         !html.contains("cdn.jsdelivr") && !html.contains("fonts.googleapis"),
         "no CDN references"
     );
+}
+
+#[test]
+fn verification_badge_follows_the_recorded_level() {
+    // `verify record` 写入的 verdict 只有 confirmed/disproved，等级在 method 里。
+    // 徽章必须按 method 区分，否则 trigger-prove 会被显示成 code-proof。
+    let badge = |method: &str, verdict: &str| {
+        let mut d = sample();
+        d.findings.truncate(1);
+        d.chains.clear();
+        d.findings[0].verification = Some(fiora_core::Verification {
+            method: method.into(),
+            pre_state: "-".into(),
+            post_state: "-".into(),
+            verdict: verdict.into(),
+            at: "2026-02-03".into(),
+            notes: String::new(),
+        });
+        let html = render_html(&d);
+        [
+            "已实测验证 · live-prove",
+            "已触发验证 · trigger-prove",
+            "代码级证明 · code-proof",
+            "已证伪 · disproved",
+        ]
+        .iter()
+        .filter(|b| html.contains(**b))
+        .map(|b| b.to_string())
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        badge("live-prove", "confirmed"),
+        vec!["已实测验证 · live-prove"]
+    );
+    assert_eq!(
+        badge("trigger-prove", "confirmed"),
+        vec!["已触发验证 · trigger-prove"]
+    );
+    assert_eq!(
+        badge("code-proof", "confirmed"),
+        vec!["代码级证明 · code-proof"]
+    );
+    assert_eq!(badge("disproved", "disproved"), vec!["已证伪 · disproved"]);
+}
+
+#[test]
+fn report_diff_classifies_changes_against_the_previous_report() {
+    use fiora_report::{compute_diff, ReportDiff};
+    let mut now_f1 = finding(
+        "f1",
+        "旧发现",
+        Severity::Critical,
+        VerdictConclusion::TruePositive,
+        "ssrf",
+    );
+    now_f1.verification = None;
+    let mut now_f2 = finding(
+        "f2",
+        "新发现",
+        Severity::High,
+        VerdictConclusion::TruePositive,
+        "sqli",
+    );
+    now_f2.verification = None;
+    let mut now_f3 = finding(
+        "f3",
+        "被推翻的",
+        Severity::High,
+        VerdictConclusion::FalsePositive,
+        "idor",
+    );
+    now_f3.verification = None;
+    let mut now_f4 = finding(
+        "f4",
+        "降级的",
+        Severity::Low,
+        VerdictConclusion::TruePositive,
+        "xss",
+    );
+    now_f4.verification = None;
+    let prev_f1 = finding(
+        "f1",
+        "旧发现",
+        Severity::High,
+        VerdictConclusion::TruePositive,
+        "ssrf",
+    );
+    let prev_f3 = finding(
+        "f3",
+        "被推翻的",
+        Severity::High,
+        VerdictConclusion::TruePositive,
+        "idor",
+    );
+    let prev_f4 = finding(
+        "f4",
+        "降级的",
+        Severity::High,
+        VerdictConclusion::TruePositive,
+        "xss",
+    );
+    let prev = serde_json::json!({
+        "generatedAt": "2026-01-01T00:00:00Z",
+        "findings": [prev_f1, prev_f3, prev_f4, finding("gone", "被清理的", Severity::Medium, VerdictConclusion::TruePositive, "xss")],
+    });
+    let d = compute_diff(&prev, &[now_f1, now_f2, now_f3, now_f4]).unwrap();
+    assert_eq!(
+        d.added.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        vec!["f2"]
+    );
+    assert_eq!(
+        d.escalated
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["f1"]
+    );
+    assert_eq!(
+        d.downgraded
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["f4"]
+    );
+    assert_eq!(
+        d.resolved.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        vec!["f3"]
+    );
+    assert_eq!(
+        d.removed.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        vec!["gone"]
+    );
+    assert!(!d.is_empty());
+    let empty: ReportDiff = ReportDiff {
+        previous_at: "x".into(),
+        ..Default::default()
+    };
+    assert!(empty.is_empty());
+    // 渲染：diff 段落出现在执行摘要里
+    let mut data = sample();
+    data.diff = Some(d);
+    let html = render_html(&data);
+    assert!(html.contains("自上一份报告"), "diff 段落必须渲染");
+    assert!(html.contains("升级（1）"));
 }

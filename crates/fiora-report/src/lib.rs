@@ -60,6 +60,122 @@ pub struct ReportData {
     pub surface: Vec<SurfaceRow>,
     pub method_notes: Vec<String>,
     pub cost_summary: Option<String>,
+    /// 与上一份报告相比的变化（`fiora report --diff`）。None = 不展示。
+    pub diff: Option<ReportDiff>,
+}
+
+/// 两次报告之间的发现变化。增量复跑是核心卖点，但报告此前每次都是全量快照。
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportDiff {
+    /// 上一份报告的生成时间
+    pub previous_at: String,
+    pub added: Vec<DiffEntry>,
+    pub escalated: Vec<DiffEntry>,
+    pub downgraded: Vec<DiffEntry>,
+    /// 结论从 TP/uncertain 变为 FP，或验证为 disproved
+    pub resolved: Vec<DiffEntry>,
+    /// 上一份有、这一份没有（被清理或身份变化）
+    pub removed: Vec<DiffEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffEntry {
+    pub id: String,
+    pub title: String,
+    pub detail: String,
+}
+
+impl ReportDiff {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty()
+            && self.escalated.is_empty()
+            && self.downgraded.is_empty()
+            && self.resolved.is_empty()
+            && self.removed.is_empty()
+    }
+}
+
+/// 由上一份 `report.json` 与当前发现计算变化。
+pub fn compute_diff(previous: &serde_json::Value, now: &[Finding]) -> Option<ReportDiff> {
+    let prev_at = previous.get("generatedAt")?.as_str()?.to_string();
+    let prev_list = previous.get("findings")?.as_array()?.clone();
+    let entry = |f: &Finding, detail: String| DiffEntry {
+        id: f.id.clone(),
+        title: f.title.clone(),
+        detail,
+    };
+    let sev = |v: &serde_json::Value| {
+        v.get("severity")
+            .and_then(|s| s.as_str())
+            .map(str::to_string)
+    };
+    let concl = |v: &serde_json::Value| {
+        v.get("verdict")
+            .and_then(|v| v.get("conclusion"))
+            .and_then(|c| c.as_str())
+            .map(str::to_string)
+    };
+    let rank = |s: &str| match s.to_ascii_uppercase().as_str() {
+        "CRITICAL" => 5u8,
+        "HIGH" => 4,
+        "MEDIUM" => 3,
+        "LOW" => 2,
+        _ => 1,
+    };
+    let mut diff = ReportDiff {
+        previous_at: prev_at,
+        ..Default::default()
+    };
+    let now_map: HashMap<&str, &Finding> = now.iter().map(|f| (f.id.as_str(), f)).collect();
+    for p in &prev_list {
+        let id = p.get("id").and_then(|i| i.as_str()).unwrap_or("");
+        let Some(cur) = now_map.get(id) else {
+            diff.removed.push(DiffEntry {
+                id: id.to_string(),
+                title: p
+                    .get("title")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                detail: "上一份报告有、本份没有".into(),
+            });
+            continue;
+        };
+        let p_sev = sev(p).unwrap_or_default();
+        let c_sev = format!("{:?}", cur.severity).to_ascii_uppercase();
+        let p_c = concl(p).unwrap_or_default();
+        let c_c = cur
+            .verdict
+            .as_ref()
+            .map(|v| format!("{:?}", v.conclusion))
+            .unwrap_or_default();
+        let disproved = cur
+            .verification
+            .as_ref()
+            .is_some_and(|v| v.method == "disproved");
+        if disproved || (c_c == "FalsePositive" && p_c != "FalsePositive") {
+            diff.resolved
+                .push(entry(cur, format!("结论 {p_c} → {c_c}")));
+        } else if rank(&c_sev) > rank(&p_sev) {
+            diff.escalated
+                .push(entry(cur, format!("{p_sev} → {c_sev}")));
+        } else if rank(&c_sev) < rank(&p_sev) {
+            diff.downgraded
+                .push(entry(cur, format!("{p_sev} → {c_sev}")));
+        }
+    }
+    for f in now {
+        if !prev_list
+            .iter()
+            .any(|p| p.get("id").and_then(|i| i.as_str()) == Some(f.id.as_str()))
+        {
+            diff.added
+                .push(entry(f, format!("{:?}", f.severity).to_ascii_uppercase()));
+        }
+    }
+    Some(diff)
 }
 
 // ---------- RCE 提取规则（docs/REPORT-TEMPLATE.md） ----------
@@ -126,16 +242,24 @@ pub fn partition_findings(d: &ReportData) -> (Vec<&Finding>, Vec<&Finding>, Vec<
 }
 
 /// 独立攻击链卡（模板语义：真链用 mermaid 表达，不罗列两两组合；最多 5 条）。
+/// 链只来自 compose 的确认会话；步骤引用的发现若被 `--severity` 过滤掉，
+/// 这条链在当前视图里不完整，跳过而不是画一条缺环的链。
 fn chain_cards(d: &ReportData) -> String {
     let mut chain_html = String::new();
-    for (i, c) in d.chains.iter().take(5).enumerate() {
+    for (i, c) in d
+        .chains
+        .iter()
+        .filter(|c| c.broken_by.is_none())
+        .take(5)
+        .enumerate()
+    {
         let steps: Vec<String> = c
             .steps
             .iter()
             .filter_map(|st| d.findings.iter().find(|f| f.id == st.finding_id))
             .map(|f| f.title.clone())
             .collect();
-        if steps.len() < 2 {
+        if steps.len() < 2 || steps.len() != c.steps.len() {
             continue;
         }
         let ids: Vec<String> = (0..steps.len()).map(|j| format!("C{i}_{j}")).collect();
@@ -195,6 +319,7 @@ pub fn render_html(d: &ReportData) -> String {
     }
 
     let summary = exec_summary(&rce, &other, &fps, d);
+    let diff_html = diff_section(d);
     // ordered = rce ++ other（partition 前的严重度降序全集，供关键发现精选）
     let mut ordered: Vec<&Finding> = rce.iter().chain(other.iter()).copied().collect();
     ordered.sort_by_key(|f| std::cmp::Reverse(f.severity.rank()));
@@ -240,6 +365,7 @@ pub fn render_html(d: &ReportData) -> String {
 <section id="summary">
   <div class="section-head"><span class="idx">00</span><h2>执行摘要</h2></div>
   <p class="section-desc">{summary}</p>
+{diff_html}
 </section>
 <section id="dashboard">
   <div class="section-head"><span class="idx">01</span><h2>风险总览仪表盘</h2></div>
@@ -293,6 +419,7 @@ pub fn render_html(d: &ReportData) -> String {
         js = TEMPLATE_JS,
         hero = hero,
         summary = summary,
+        diff_html = diff_html,
         key_findings = key_findings,
         rce_html = rce_html,
         chain_html = chain_html,
@@ -311,6 +438,38 @@ pub fn render_html(d: &ReportData) -> String {
 }
 
 // ---------- sections ----------
+
+/// 「自上一份报告以来的变化」：新增 / 升级 / 降级 / 已解决 / 移除。
+fn diff_section(d: &ReportData) -> String {
+    let Some(diff) = &d.diff else {
+        return String::new();
+    };
+    if diff.is_empty() {
+        return format!(
+            "<div class=\"card\"><p>与上一份报告（{}）相比无变化。</p></div>",
+            esc(&diff.previous_at)
+        );
+    }
+    let block = |label: &str, items: &[DiffEntry]| -> String {
+        if items.is_empty() {
+            return String::new();
+        }
+        let lis = items.iter().map(|e| {
+            format!("<li><a href=\"#finding-{}\" class=\"jump-ref\">{}</a> <span style=\"color:var(--text-dim);font-size:12px;\">{}</span></li>",
+                esc(&e.id), esc(&e.title), esc(&e.detail))
+        }).collect::<String>();
+        format!("<div class=\"f-block full\"><div class=\"lbl\">{label}（{}）</div><ul>{lis}</ul></div>", items.len())
+    };
+    format!(
+        "<div class=\"card\"><div class=\"lbl\" style=\"margin-bottom:6px;\">自上一份报告（{}）以来的变化</div>{added}{esc_}{down}{resolved}{removed}</div>",
+        esc(&diff.previous_at),
+        added = block("新增", &diff.added),
+        esc_ = block("升级", &diff.escalated),
+        down = block("降级", &diff.downgraded),
+        resolved = block("已解决 / 推翻", &diff.resolved),
+        removed = block("移除", &diff.removed),
+    )
+}
 
 fn hero_section(d: &ReportData) -> String {
     format!(
@@ -503,20 +662,28 @@ fn poc_card(n: usize, f: &Finding, d: &ReportData) -> String {
         ),
     };
 
-    // 诚实三级 + 静态差分 + FP 否决，各有明确语义（不再 verdict·method 双写）
+    // 诚实三级 + 静态差分 + FP 否决，各有明确语义。等级以 `method` 为准
+    // （`verify record` 写入的 verdict 只有 confirmed/disproved 两种）。
     let ver_chip = match &f.verification {
-        Some(v) if v.verdict == "confirmed" => {
+        Some(v) if v.method == "live-prove" => {
             chip_with_stamp("ok", "已实测验证 · live-prove", &v.at)
+        }
+        Some(v) if v.method == "trigger-prove" => {
+            chip_with_stamp("ok", "已触发验证 · trigger-prove", &v.at)
+        }
+        Some(v) if v.method == "disproved" => chip_with_stamp("ghost", "已证伪 · disproved", &v.at),
+        Some(v) if v.method == "code-proof" => {
+            chip_with_stamp("ghost", "代码级证明 · code-proof", &v.at)
         }
         Some(v) if v.method == "fix-check" => chip_with_stamp(
             "ghost",
             &format!("修复校验 · 静态差分（post: {}）", esc(&v.post_state)),
             &v.at,
         ),
-        Some(v) if v.verdict == "trigger-prove" => {
-            chip_with_stamp("ok", "已触发验证 · trigger-prove", &v.at)
+        Some(v) if v.method == "static-diff" => {
+            chip_with_stamp("ghost", &format!("补丁差分 · {}", esc(&v.verdict)), &v.at)
         }
-        Some(v) => chip_with_stamp("ghost", "代码级证明 · code-proof", &v.at),
+        Some(_) => "<span class=\"chip ghost\">未验证</span>".to_string(),
         None if f.verdict.as_ref().map(|v| v.conclusion)
             == Some(fiora_core::types::VerdictConclusion::FalsePositive) =>
         {

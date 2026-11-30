@@ -35,6 +35,7 @@ fn finding() -> Finding {
         slug: "sqli".into(),
         title: "SQL injection".into(),
         severity: Severity::High,
+        severity_source: fiora_core::SeveritySource::Judge,
         category: "sqli".into(),
         file: "api/vuln.go".into(),
         line: 3,
@@ -66,6 +67,9 @@ fn finding() -> Finding {
         chain_ids: vec![],
         agent: None,
         verification: None,
+        verification_history: vec![],
+        revalidated_at: None,
+        reach_tier: None,
     }
 }
 

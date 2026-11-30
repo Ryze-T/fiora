@@ -246,6 +246,29 @@ pub struct AgentProvenance {
 
 // ---------- Finding (first-class entity) ----------
 
+/// 严重度来源的优先级（数值越大越权威）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeveritySource {
+    Judge,
+    Revalidate,
+    Verify,
+}
+
+impl SeveritySource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SeveritySource::Judge => "judge",
+            SeveritySource::Revalidate => "revalidate",
+            SeveritySource::Verify => "verify",
+        }
+    }
+}
+
+fn default_severity_source() -> SeveritySource {
+    SeveritySource::Judge
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Verification {
@@ -268,6 +291,11 @@ pub struct Finding {
     pub slug: String,
     pub title: String,
     pub severity: Severity,
+    /// 严重度的来源：`judge`（判定）/ `revalidate`（复核）/ `verify`（实测回填）。
+    /// 高优先级来源可以覆盖低优先级（实测 > 复核 > 判定），同级不覆盖——
+    /// 否则首次判错级别，换更强模型重跑也改不过来。旧账本无此字段视为 `judge`。
+    #[serde(default = "default_severity_source")]
+    pub severity_source: SeveritySource,
     pub category: String,
     pub file: String,
     pub line: u32,
@@ -300,9 +328,22 @@ pub struct Finding {
     pub chain_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentProvenance>,
-    /// L4 verification record (pre/post-patch differential or fix check).
+    /// L4 verification record (pre/post-patch differential or fix check)——
+    /// **最新一条**。历史在 `verification_history` 里追加保留。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verification: Option<Verification>,
+    /// 验证结论的完整历史（追加，不覆盖）：同一发现被反复 record 时，
+    /// 前一次的实测记录不能被后一次静默冲掉（审计轨迹 = 可信度）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_history: Vec<Verification>,
+    /// 对抗性复核的时间戳：有值 = 这条发现已复核过，`process` 重跑不再重复复核
+    /// （此前每次重跑都把全部 HIGH+ 发现重新复核一遍，成本翻倍且结论漂移）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revalidated_at: Option<String>,
+    /// 可达性档位（判定模型输出的枚举，座次表的排序依据）。旧账本没有这个字段，
+    /// 消费方回落到 `family::reach_tier` 的关键词推断。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach_tier: Option<String>,
 }
 
 // ---------- Chain (first-class, cross-file) ----------
@@ -325,30 +366,20 @@ pub struct ChainStep {
     pub note: String,
 }
 
-/// 链的机制可达性（A2 传输层兼容检查产物）
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ChainReach {
-    /// 步骤间机制直接可达
-    #[default]
-    Direct,
-    /// 需要传输层桥接（如 HTTP SSRF 打不到裸 TCP 服务，需另寻立足点）
-    TransportGap,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Chain {
     pub id: String,
     pub title: String,
     pub pattern: ChainPattern,
-    /// 机制可达性标注
-    #[serde(default)]
-    pub reach: ChainReach,
     pub steps: Vec<ChainStep>,
     /// Terminal impact, quantified (data+volume / RCE / takeover).
     pub impact: String,
     pub severity: Severity,
+    /// 链的某个步骤后来被复核/实测推翻（FP 或 disproved）：链不再成立。
+    /// 不删除（审计轨迹），报告里标注「已失效」并说明是哪一步。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broken_by: Option<String>,
 }
 
 // ---------- FileRecord (file account book) ----------

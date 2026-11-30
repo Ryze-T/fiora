@@ -15,8 +15,9 @@ pub(crate) fn cmd_report(
     severity: &str,
     sarif: Option<&Path>,
     fail_on: Option<&str>,
+    diff: bool,
 ) -> Result<(), String> {
-    cmd_report_with(root, out, severity, sarif, fail_on, false)
+    cmd_report_with(root, out, severity, sarif, fail_on, false, diff)
 }
 
 /// `zero_model` = 本次交付没调用任何模型（`run --no-ai`）。此时报告必须说清
@@ -29,6 +30,7 @@ pub(crate) fn cmd_report_with(
     sarif: Option<&Path>,
     fail_on: Option<&str>,
     zero_model: bool,
+    diff: bool,
 ) -> Result<(), String> {
     crate::support::validate_severity(severity)?;
     if let Some(level) = fail_on {
@@ -109,17 +111,26 @@ pub(crate) fn cmd_report_with(
         });
     }
 
-    // code context for readability: line-numbered snippets around each finding
+    // code context for readability: line-numbered snippets around each finding.
+    // 按文件分组、每个文件只读一次（同一文件几十条发现时此前读几十次）。
     let mut snippets = std::collections::HashMap::new();
+    let mut by_file: BTreeMap<&str, Vec<&fiora_core::Finding>> = BTreeMap::new();
     for f in &findings {
-        if let Ok(content) = fs::read_to_string(root.join(&f.file)) {
+        by_file.entry(f.file.as_str()).or_default().push(f);
+    }
+    for (file, fs_in_file) in &by_file {
+        let Ok(content) = fs::read_to_string(root.join(file)) else {
+            continue;
+        };
+        let lines: Vec<&str> = content.lines().collect();
+        for f in fs_in_file {
             let start = f.line.saturating_sub(4).max(1) as usize;
-            let end = (f.line as usize + 6).min(content.lines().count());
-            let snip: String = content
-                .lines()
+            let end = (f.line as usize + 6).min(lines.len().max(1));
+            let snip: String = lines
+                .iter()
                 .enumerate()
                 .skip(start - 1)
-                .take(end - start + 1)
+                .take(end.saturating_sub(start) + 1)
                 .map(|(i, l)| format!("{:>5} │ {}", i + 1, l))
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -181,9 +192,9 @@ pub(crate) fn cmd_report_with(
         coverage,
         surface: rows,
         method_notes,
+        diff: None,
     };
 
-    let html = fiora_report::render_html(&data);
     let out_path = out
         .map(|o| {
             let p = PathBuf::from(o);
@@ -201,6 +212,38 @@ pub(crate) fn cmd_report_with(
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
+    // `--diff`：与同目录上一份 report.json 对比，把变化渲染进执行摘要。
+    // 上一份必须在覆盖之前读出来。
+    let mut data = data;
+    if diff {
+        let prev_path = out_path.with_extension("json");
+        match fs::read_to_string(&prev_path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        {
+            Some(prev) => match fiora_report::compute_diff(&prev, &data.findings) {
+                Some(d) if !d.is_empty() => println!(
+                    "diff: +{} 新增 · {} 升级 · {} 降级 · {} 已解决 · {} 移除（对比 {}）",
+                    d.added.len(),
+                    d.escalated.len(),
+                    d.downgraded.len(),
+                    d.resolved.len(),
+                    d.removed.len(),
+                    d.previous_at
+                ),
+                Some(_) => println!("diff: 与上一份报告相比无变化"),
+                None => println!("diff: 上一份 report.json 缺少 generatedAt/findings，无法对比"),
+            },
+            None => println!("diff: 没有可对比的上一份 report.json（首次报告）"),
+        }
+        if let Some(prev) = fs::read_to_string(out_path.with_extension("json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        {
+            data.diff = fiora_report::compute_diff(&prev, &data.findings);
+        }
+    }
+    let html = fiora_report::render_html(&data);
     fs::write(&out_path, html).map_err(|e| e.to_string())?;
     println!("report: {}", out_path.display());
 

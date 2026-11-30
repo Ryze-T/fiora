@@ -3,12 +3,16 @@
 pub(crate) mod agent;
 pub(crate) mod compose;
 pub(crate) mod doctor;
+pub(crate) mod draft_rules;
 pub(crate) mod eval;
+pub(crate) mod explore;
 pub(crate) mod family;
 pub(crate) mod init;
 pub(crate) mod lab;
 pub(crate) mod pipeline;
+pub(crate) mod profile;
 pub(crate) mod report;
+pub(crate) mod rewrite;
 pub(crate) mod rules;
 pub(crate) mod status;
 pub(crate) mod trace;

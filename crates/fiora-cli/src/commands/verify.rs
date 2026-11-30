@@ -93,10 +93,18 @@ pub(crate) fn cmd_verify_record(
     if let Some(s) = severity {
         let sev = fiora_processor::parse_severity(s)?;
         ledger
-            .set_finding_severity(finding, sev)
+            .set_finding_severity(finding, sev, fiora_core::SeveritySource::Verify)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("finding not found: {finding}"))?;
         println!("severity: {finding} → {s}");
+    }
+    if verdict == "disproved" {
+        let n = ledger
+            .revalidate_chains_for(finding, "实测证伪（disproved）")
+            .map_err(|e| e.to_string())?;
+        if n > 0 {
+            println!("chains: {n} 条链因 {finding} 被证伪而失效");
+        }
     }
     ledger
         .record_audit_stage("verify", None, "all")

@@ -1,6 +1,6 @@
 {
   "name": "deser-java-readobject",
-  "description": "Java deserialization: ObjectInputStream on user data (CVE-2023-21930 \u7c7b)",
+  "description": "Java 反序列化：HTTP 请求体经 StateServlet 直达 ObjectInputStream.readObject（CVE-2023-21930 类）",
   "expected": [
     {
       "file": "State.java",

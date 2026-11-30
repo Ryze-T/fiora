@@ -182,3 +182,29 @@ def read_item(item_id: int):
         "next file route missing: {routes:?}"
     );
 }
+
+#[test]
+fn servlet_entries_are_enumerated() {
+    // 纯 Servlet 应用的入口面：@WebServlet 声明 + HttpServlet 的 do* 方法。
+    // 此前只认 Spring/JAX-RS，这类仓库 surface 为空，判定层拿不到 entry。
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("StateServlet.java"),
+        "@WebServlet(\"/state\")\npublic class StateServlet extends HttpServlet {\n    @Override\n    protected void doPost(HttpServletRequest req, HttpServletResponse resp) {\n    }\n}\n",
+    )
+    .unwrap();
+    let entries = fiora_scanner::enumerate_surface(dir.path());
+    let routes: Vec<Option<&str>> = entries.iter().map(|e| e.route.as_deref()).collect();
+    assert!(
+        routes.contains(&Some("/state")),
+        "@WebServlet route must be enumerated: {routes:?}"
+    );
+    assert!(
+        entries.iter().any(|e| e.symbol.contains("doPost")),
+        "HttpServlet.doPost must be enumerated: {:?}",
+        entries
+            .iter()
+            .map(|e| e.symbol.as_str())
+            .collect::<Vec<_>>()
+    );
+}

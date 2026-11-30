@@ -1,5 +1,7 @@
 use fiora_core::id::candidate_id;
-use fiora_core::{CallHop, Candidate, CandidateChannel, EntryAnchor, EvidenceGrade, HopQuality};
+use fiora_core::{
+    CallHop, Candidate, CandidateChannel, EntryAnchor, Evidence, EvidenceGrade, HopQuality,
+};
 use fiora_evidence::{
     is_complete, mark_dead_code, pre_assemble, three_elements, upgrade_with_chain,
 };
@@ -134,4 +136,48 @@ fn dead_code_marking_is_explicit() {
     let ev = map.get_mut(&c.id).unwrap();
     mark_dead_code(ev);
     assert_eq!(ev.grade, EvidenceGrade::DeadCode);
+}
+
+#[test]
+fn llm_or_unmarked_hops_do_not_upgrade_the_grade() {
+    // 诚实性：模型没显式标 traced 的跳不能让证据变成「已验证调用链」。
+    let mut ev = Evidence {
+        id: "e1".into(),
+        sink: fiora_core::CodeAnchor {
+            symbol: "s".into(),
+            file: "a.go".into(),
+            line: 1,
+        },
+        sources: vec![],
+        entries: vec![],
+        call_chain: vec![],
+        grade: EvidenceGrade::Inferred,
+        unresolved_hops: vec![],
+        tool: "pre-assemble".into(),
+    };
+    upgrade_with_chain(
+        &mut ev,
+        vec![CallHop {
+            from: "a".into(),
+            to: "b".into(),
+            quality: HopQuality::Llm,
+        }],
+        vec![],
+    );
+    assert_eq!(ev.grade, EvidenceGrade::Inferred, "Llm 跳不升级");
+
+    upgrade_with_chain(
+        &mut ev,
+        vec![CallHop {
+            from: "a".into(),
+            to: "b".into(),
+            quality: HopQuality::Traced,
+        }],
+        vec![],
+    );
+    assert_eq!(
+        ev.grade,
+        EvidenceGrade::CallchainVerified,
+        "显式 traced 才升级"
+    );
 }

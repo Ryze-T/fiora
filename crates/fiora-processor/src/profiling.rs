@@ -84,6 +84,8 @@ pub fn run_proj_profile(
         system_prompt: None,
         timeout: None,
         tools: None,
+        json_schema: None,
+        force_schema_from_start: false,
     };
     let out = runner.run(root, &req)?;
     match parse_proj_profile(&out.text) {

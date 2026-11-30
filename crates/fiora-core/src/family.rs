@@ -243,8 +243,31 @@ const CWE_KEYWORDS: &[(&str, &str)] = &[
     ("任意代码", "CWE-94"),
 ];
 
+/// 发现的可达性档位：优先用判定模型输出的枚举（`Finding.reach_tier`），
+/// 旧账本没有该字段时回落到 preconditions 文本的关键词推断。
+pub fn tier_of(f: &Finding) -> ReachTier {
+    f.reach_tier
+        .as_deref()
+        .and_then(parse_reach_tier)
+        .unwrap_or_else(|| reach_tier(&f.preconditions))
+}
+
+/// 判定模型输出的档位枚举（judge.md 的 `reach_tier` 字段）。
+pub fn parse_reach_tier(s: &str) -> Option<ReachTier> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "unconditional" => Some(ReachTier::Unconditional),
+        "network" | "network-reach" => Some(ReachTier::NetworkReach),
+        "deploy-mode" | "deploy" | "deployment" => Some(ReachTier::DeployMode),
+        "supply-chain" | "supplychain" => Some(ReachTier::SupplyChain),
+        "workflow" => Some(ReachTier::Workflow),
+        _ => None,
+    }
+}
+
 /// 由 preconditions 文本推可达性档位：取所有条件中最靠后（最难）的档位。
 /// 空条件列表 = Unconditional（账本契约里 preconditions 必填，空即无前置）。
+/// **仅作旧账本的回落**：关键词匹配不可靠（"需"/"配置" 几乎命中任何条件），
+/// 新发现由判定模型直接输出 `reach_tier`。
 pub fn reach_tier(preconditions: &[String]) -> ReachTier {
     if preconditions.is_empty() {
         return ReachTier::Unconditional;
@@ -327,9 +350,14 @@ pub fn classify(f: &Finding) -> Family {
         || exec_prims
             .iter()
             .any(|k| f.sink_symbol.to_lowercase().contains(k))
-        || title_rce
-            .iter()
-            .any(|k| crate::util::contains_word(&f.title, k))
+        // 标题里的否定（「非 RCE」「不构成命令执行」）不算声称
+        || title_rce.iter().any(|k| {
+            let lower = f.title.to_lowercase();
+            crate::util::contains_word(&f.title, k)
+                && lower
+                    .match_indices(k)
+                    .any(|(i, _)| !crate::util::is_negated(&lower, i))
+        })
     {
         return Family::Rce;
     }
@@ -419,7 +447,7 @@ pub fn rank_by_family(findings: &[&Finding]) -> Vec<(Family, Vec<FamilyRow>)> {
             id: f.id.clone(),
             title: f.title.clone(),
             severity: format!("{:?}", f.severity),
-            tier: reach_tier(&f.preconditions),
+            tier: tier_of(f),
             precondition_count: f.preconditions.len(),
         };
         match groups.iter_mut().find(|(g, _)| *g == fam) {
@@ -450,6 +478,7 @@ mod tests {
             slug: cat.into(),
             title: title.into(),
             severity: Severity::High,
+            severity_source: crate::types::SeveritySource::Judge,
             category: cat.into(),
             file: "a.py".into(),
             line: 1,
@@ -467,6 +496,9 @@ mod tests {
             chain_ids: vec![],
             agent: None,
             verification: None,
+            verification_history: vec![],
+            revalidated_at: None,
+            reach_tier: None,
         }
     }
 
@@ -566,6 +598,41 @@ mod tests {
         assert_eq!(rows[0].title, "无条件洞");
         assert_eq!(rows[1].title, "网络洞");
         assert_eq!(rows[2].title, "形态洞");
+    }
+
+    #[test]
+    fn negated_title_claim_is_not_rce() {
+        let n = f("XX 处不构成命令执行", "other", None, vec![]);
+        assert_ne!(classify(&n), Family::Rce, "标题否定不算 RCE 声称");
+        let p = f("XX 处可执行任意命令", "other", None, vec![]);
+        assert_eq!(classify(&p), Family::Rce);
+    }
+
+    #[test]
+    fn model_tier_wins_and_invalid_values_fall_back() {
+        let mut f = f("t", "authz", None, vec!["需多节点部署"]);
+        f.reach_tier = Some("unconditional".into());
+        assert_eq!(
+            tier_of(&f),
+            ReachTier::Unconditional,
+            "模型枚举优先于关键词"
+        );
+        f.reach_tier = Some("nonsense".into());
+        assert_eq!(
+            tier_of(&f),
+            ReachTier::DeployMode,
+            "非法枚举回落到关键词推断"
+        );
+        f.reach_tier = None;
+        assert_eq!(tier_of(&f), ReachTier::DeployMode, "旧账本无字段走回落");
+        assert_eq!(
+            parse_reach_tier("network-reach"),
+            Some(ReachTier::NetworkReach)
+        );
+        assert_eq!(
+            parse_reach_tier("supply-chain"),
+            Some(ReachTier::SupplyChain)
+        );
     }
 
     #[test]

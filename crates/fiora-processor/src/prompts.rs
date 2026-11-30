@@ -31,25 +31,40 @@ pub const SEMANTIC_EXPLORE_BUILTIN: &str = include_str!("../assets/prompts/seman
 pub fn json_repair_prompt(original_task: &str, bad: &str) -> String {
     // 只说「不是合法 JSON」时模型会原样重发同一份错位输出，一次修复机会白扔。
     // 解析器原话（出错行列 + 原因）能指出到底哪个字符坏了，这里就地取。
-    let parser_says = serde_json::from_str::<serde_json::Value>(crate::verdict::extract_json(bad))
+    let slice = crate::verdict::extract_json(bad);
+    let parser_says = serde_json::from_str::<serde_json::Value>(slice)
         .err()
         .map(|e| {
-            format!(
+            let mut msg = format!(
                 "The parser rejected it with:\n{e}\n\nThat message names the exact place \
-                 it stopped — an unbalanced brace, a stray comma, or an unescaped quote \
-                 inside a string. Fix that spot.\n"
-            )
-        })
-        .unwrap_or_else(|| {
-            "It parsed as JSON but matched none of the accepted shapes — check the object \
-             keys against the schema above.\n"
-                .to_string()
+             it stopped — an unbalanced brace, a stray comma, or an unescaped quote \
+             inside a string. Fix that spot.\n"
+            );
+            // 最常见的错位是确定的：`verdict` 没闭合就写了 `repro_pack`（`},"repro_pack":{`
+            // 处少一个 `}`）。解析器原话只说「expected ',' or '}'」，模型据此重发还是错的
+            // （冷跑实测：修复轮 6/10 仍坏）。把**具体位置**指出来，修复才有靶子。
+            if let Some(at) = crate::verdict::missing_brace_before_repro(slice) {
+                msg.push_str(&format!(
+                "Specifically: at character {at}, right before `\"repro_pack\"`, the `verdict` \
+                 object is not closed. You wrote `}}`,\"repro_pack\"` but it must be \
+                 `}},\"repro_pack\"` — one more `}}`. Check every finding for the same mistake.\n"
+            ));
+            }
+            msg
         });
+    let parser_says = parser_says.unwrap_or_else(|| {
+        "It parsed as JSON but matched none of the accepted shapes — check the object \
+         keys against the schema above.\n"
+            .to_string()
+    });
     format!(
         "{original_task}\n\n---\nYour previous reply was not usable. {parser_says}\n\
-         Complete the task above and reply with ONLY the JSON value matching the \
-         schema requested in the task above — one value, no fences, no commentary.\
-         \n\nPrevious reply:\n{}",
+         Re-emit the SAME findings with the same conclusions. Brace discipline: `verdict` and \
+         `repro_pack` are siblings inside each finding — after `\"notes\":\"...\"}}` (closes \
+         rebuttals + verdict) write `,\"repro_pack\":{{`; before the next finding close both \
+         `repro_pack` and the finding (`\"status\":\"inferred\"}}`). Count braces before replying.\n\
+         Reply with ONLY the JSON value matching the schema requested in the task above — one \
+         value, no fences, no commentary.\n\nPrevious reply:\n{}",
         bad.chars().take(4000).collect::<String>()
     )
 }
@@ -58,16 +73,35 @@ pub fn json_repair_prompt(original_task: &str, bad: &str) -> String {
 /// 缺 PoC / 身份锚点为空 / rebuttal 未确认…）。与「不是 JSON」的修复不同，这里必须
 /// 把具体违规点喂回去，否则模型会原样重发同一份输出。
 pub fn contract_repair_prompt(original_task: &str, violation: &str, bad: &str) -> String {
+    // 冷跑实测（mimo-v2.6-pro）：缺 `repro_pack` 的修复轮里，模型把 repro_pack 塞进了
+    // `verdict` 对象内部（与 rebuttals 同级），JSON 合法但顶层仍缺字段，再次被拒。
+    // 修复提示必须把**层级**说死：repro_pack 是 finding 的顶层 key，与 verdict 平级。
+    let misplaced = bad.contains("\"repro_pack\"") && {
+        // 顶层没有 repro_pack：每个 `"repro_pack"` 之前最近的未闭合对象不是 finding
+        crate::verdict::repro_pack_nested_in_verdict(bad)
+    };
+    let placement = if misplaced {
+        "PLACEMENT: in your previous reply `repro_pack` was nested INSIDE the `verdict` object. \
+         That is wrong. `repro_pack` is a TOP-LEVEL key of each finding, a SIBLING of `verdict` \
+         (same level as `slug`, `impact`, `evidence`). Move it out: close `verdict` first, then \
+         write `\"repro_pack\":{...}`.\n"
+    } else {
+        ""
+    };
     format!(
         "{original_task}\n\n---\nYour previous reply WAS valid JSON but violated the audit \
-         contract:\n{violation}\n\nRe-emit the SAME findings with the same conclusions, \
-         fixing only what the violation names. Every `true-positive` must carry: a non-empty \
-         `impact` (concrete consequence + why the severity holds), a `repro_pack` whose \
-         `request`/`expected`/`actual` are filled, a non-empty `sink_symbol` and \
-         `enclosing_fn`, `evidence.entries` plus `evidence.call_chain`, and \
-         `verdict.rebuttals.reachable: true`. If a finding cannot honestly satisfy that, \
-         lower its conclusion to `uncertain` instead of leaving fields empty. Reply with ONLY \
-         the JSON value, no fences, no commentary.\n\nPrevious reply:\n{}",
+         contract:\n{violation}\n\n{placement}\
+         Re-emit the SAME findings with the same conclusions, fixing only what the violation \
+         names. Do NOT re-investigate, do NOT call tools, do NOT drop findings: the code has \
+         already been read in the previous turn and the previous reply is reproduced below — \
+         your only job is to fix the named defect in its JSON. Returning an empty \
+         `findings` array here is a refusal, not a fix. Every `true-positive` must carry: a non-empty `impact` (concrete consequence + \
+         why the severity holds), a `repro_pack` whose `request`/`expected`/`actual` are filled, \
+         a non-empty `sink_symbol` and `enclosing_fn`, `evidence.entries` plus \
+         `evidence.call_chain` with every hop `\"quality\":\"traced\"`, and \
+         `verdict.rebuttals.reachable: true`. If a finding cannot honestly satisfy that, lower \
+         its conclusion to `uncertain` instead of leaving fields empty. Reply with ONLY the \
+         JSON value, no fences, no commentary.\n\nPrevious reply:\n{}",
         bad.chars().take(6000).collect::<String>()
     )
 }
@@ -80,9 +114,20 @@ pub fn hunt_plan_prompt(
     uncovered: &[String],
     hunt_memo: Option<&str>,
 ) -> String {
+    hunt_plan_prompt_with(tech, surface_summary, uncovered, hunt_memo, None)
+}
+
+/// 同 [`hunt_plan_prompt`]，`prompts_dir` 有值时技术栈 playbook 读用户覆盖。
+pub fn hunt_plan_prompt_with(
+    tech: &[String],
+    surface_summary: &str,
+    uncovered: &[String],
+    hunt_memo: Option<&str>,
+    prompts_dir: Option<&Path>,
+) -> String {
     format!(
         include_str!("../assets/prompts/hunt-plan.md"),
-        highlights = with_memo(tech_highlights(tech), hunt_memo),
+        highlights = with_memo(&tech_highlights_from(tech, prompts_dir), hunt_memo),
         surface = if surface_summary.trim().is_empty() {
             "(none provided — hypothesize from the file list)"
         } else {
@@ -99,82 +144,106 @@ pub fn hunt_plan_prompt(
 /// Per-tech threat highlights (DESIGN.md §5): injected when the tech stack is
 /// detected. This is the distilled framework trap knowledge.
 /// 把模型画像块接到 highlights 尾部（无画像 = 原样）。
-pub fn with_memo(base: String, hunt_memo: Option<&str>) -> String {
+pub fn with_memo(base: &str, hunt_memo: Option<&str>) -> String {
     match hunt_memo {
         Some(m) if !m.trim().is_empty() => format!("{base}\n{m}\n"),
-        _ => base,
+        _ => base.to_string(),
     }
 }
 
+/// Per-tech threat highlights (DESIGN.md §5): injected when the tech stack is
+/// detected. 这是蒸馏过的框架陷阱知识，**运行时数据**（P8）：每个 tag 一个
+/// `assets/tech/<tag>.md`，同 tag 的别名共用一份；用户可用 `~/.fiora/prompts/tech/<tag>.md`
+/// 覆盖或新增（改数据不重编译）。
 pub fn tech_highlights(tags: &[String]) -> String {
+    tech_highlights_from(tags, None)
+}
+
+/// `prompts_dir` 有值时优先读 `<prompts_dir>/tech/<tag>.md`（用户覆盖/新增），
+/// 否则用内置文本。未知 tag 且无用户文件 = 不注入。
+pub fn tech_highlights_from(tags: &[String], prompts_dir: Option<&Path>) -> String {
     let mut out = String::new();
-    let add = |out: &mut String, title: &str, body: &str| {
-        out.push_str(&format!("\n### {title}\n{body}\n"));
-    };
+    let mut seen = std::collections::BTreeSet::new();
     for t in tags {
-        match t.as_str() {
-            "nextjs" => add(&mut out, "Next.js",
-                "- middleware.ts is NOT sufficient auth: handlers must check auth themselves\n\
-                 - Server Actions are public POST endpoints\n\
-                 - JSON embedded in <script> needs XSS escaping; search params are untrusted\n\
-                 - cache tags can leak across tenants"),
-            "express" | "koa" | "hono" | "fastify" => add(&mut out, "Node frameworks",
-                "- route vs middleware ordering decides auth; a middleware registered after the route never runs\n\
-                 - express.static / sendFile path traversal; error responses can leak internals\n\
-                 - CORS reflect = credential theft"),
-            "gin" | "echo" | "fiber" | "chi" | "gorilla" => add(&mut out, "Go HTTP frameworks",
-                "- group middleware applies only to routes registered after the group was created\n\
-                 - c.Query/c.Param values flow into fmt.Sprintf SQL = injection\n\
-                 - c.File()/Static path traversal"),
-            "django" | "flask" | "fastapi" | "tornado" | "starlette" => add(&mut out, "Python frameworks",
-                "- Django: mark_safe / |safe bypasses auto-escaping; raw() and extra() are injection sinks\n\
-                 - Flask/Jinja: |safe and Markup; FastAPI: Depends() is the auth boundary — endpoints without it are public\n\
-                 - open redirects via next= parameters"),
-            "kubernetes" => add(&mut out, "Kubernetes 控制面/多集群",
-                "- CRD spec 字段若直驱 client 构造/网络/凭据消费 = 集群冒充与 SSRF（先核 RBAC 谁能建该 CRD）\n\
-                 - 控制面读取 Secret（kubeconfig/token/证书）是信任根：读取面、外发面、日志回显都要追\n\
-                 - admission webhook：TLS 校验跳过、CA 注入、failurePolicy=Ignore 绕过、webhook 逻辑直接信 request 内容\n\
-                 - 传播策略（PropagationPolicy/Override）：低权用户可控模板字段（privileged/hostPath/SA）扩散到成员集群 = 容器接管\n\
-                 - aggregated apiserver/聚合代理：impersonation、用系统凭据代成员集群读数据 = 跨集群越权\n\
-                 - remotecommand/pod exec/attach = 容器内 shell；目标 pod/namespace 可控即接管\n\
-                 - informer 缓存键来自队列 key 时非 IDOR；但来自用户请求的对象名/命名空间要核越权\n\
-                 - pprof/metrics/healthz 调试端口默认 0.0.0.0 = 未鉴权信息面"),
-            "serialization" | "protobuf" => add(&mut out, "序列化/编解码",
-                "- 反序列化入口（pickle/marshal/yaml.load/ObjectInputStream/XStream/Fastjson autoType/Jackson enableDefaultTyping）= RCE 面\n\
-                 - Protobuf/Thrift 生成代码之外的手工解析、Any 类型展开、动态消息 = 注入面\n\
-                 - 二次序列化：对象落库后再读回的路径常绕过入口校验"),
-            "jwt" => add(&mut out, "认证/令牌框架",
-                "- JWT: alg=none / 密钥混淆(RS256→HS256) / kid 注入 / 过期与签发校验缺失\n\
-                 - OAuth: redirect_uri 未锚定、state 缺失、code 重放\n\
-                 - Session: 固定会话、cookie 属性缺失、登出不吊销\n\
-                 - 权限注解/中间件的顺序问题（先路由后鉴权）"),
-            "kafka" | "taskqueue" | "redis" | "mongodb" => add(&mut out, "消息队列/缓存/NoSQL",
-                "- 消费者反序列化消息体（pickle/JSON 多态）= 可投毒入口\n\
-                 - Redis/Mongo 查询构造：拼接 key/查询条件 = 注入；未鉴权实例 = 直通\n\
-                 - 队列 topic/组权限：谁能投递=谁能触发消费端逻辑\n\
-                 - 任务队列（celery 等）：任务参数反序列化、task 注册表滥用"),
-            "cloudsdk" => add(&mut out, "云 SDK/对象存储",
-                "- 预签名 URL 生成：过期/范围/Content-Type 约束缺失\n\
-                 - 凭据链：环境变量/元数据服务(IMDS)暴露面、临时凭据转发\n\
-                 - 路径与桶名来自用户输入 = 越权读写（SSRF 变体）\n\
-                 - 回调/事件通知 URL 可控 = SSRF"),
-            "grpc" => add(&mut out, "RPC/服务间调用",
-                "- 拦截器链的鉴权覆盖（哪些方法裸奔）\n\
-                 - 元数据(header)透传：用户可控身份头直达下游 = 冒充\n\
-                 - 流式接口的输入校验弱于一元接口\n\
-                 - 反射服务/健康检查暴露"),
-            "xml" => add(&mut out, "XML 处理",
-                "- XXE: DocumentBuilder/SAXParser/lxml 未禁外部实体\n\
-                 - XSLT 注入、XPath 注入、XML 签名包装攻击（signature wrapping）"),
-            "spring" | "micronaut" => add(&mut out, "JVM frameworks",
-                "- @RequestMapping without auth annotation = public endpoint (class-level annotations are easy to forget)\n\
-                 - SpEL injection in @Value; mass assignment via @RequestBody binding\n\
-                 - actuator endpoints exposure"),
-            _ => {}
+        if !seen.insert(t.clone()) {
+            continue;
         }
+        let builtin = TECH_PLAYBOOKS
+            .iter()
+            .find(|(k, _)| *k == t.as_str())
+            .map(|(_, s)| *s);
+        let text = match prompts_dir {
+            Some(dir) => load_or_default(Some(&dir.join("tech")), t, builtin.unwrap_or("")),
+            None => builtin.unwrap_or("").to_string(),
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        out.push_str(&format!("\n### {}\n", tech_title(t)));
+        out.push_str(text.trim());
+        out.push('\n');
     }
     out
 }
+
+fn tech_title(tag: &str) -> &str {
+    TECH_TITLES
+        .iter()
+        .find(|(k, _)| *k == tag)
+        .map(|(_, t)| *t)
+        .unwrap_or(tag)
+}
+
+/// 内置 playbook：tag → 文本（`include_str!` 内联，与用户覆盖同一格式）。
+const TECH_PLAYBOOKS: &[(&str, &str)] = &[
+    ("nextjs", include_str!("../assets/tech/nextjs.md")),
+    ("express", include_str!("../assets/tech/express.md")),
+    ("gin", include_str!("../assets/tech/gin.md")),
+    ("django", include_str!("../assets/tech/django.md")),
+    ("kubernetes", include_str!("../assets/tech/kubernetes.md")),
+    (
+        "serialization",
+        include_str!("../assets/tech/serialization.md"),
+    ),
+    ("jwt", include_str!("../assets/tech/jwt.md")),
+    ("kafka", include_str!("../assets/tech/kafka.md")),
+    ("cloudsdk", include_str!("../assets/tech/cloudsdk.md")),
+    ("grpc", include_str!("../assets/tech/grpc.md")),
+    ("xml", include_str!("../assets/tech/xml.md")),
+    ("spring", include_str!("../assets/tech/spring.md")),
+];
+
+/// tag → 小节标题（别名共用同一标题）。
+const TECH_TITLES: &[(&str, &str)] = &[
+    ("nextjs", "Next.js"),
+    ("express", "Node frameworks"),
+    ("koa", "Node frameworks"),
+    ("hono", "Node frameworks"),
+    ("fastify", "Node frameworks"),
+    ("gin", "Go HTTP frameworks"),
+    ("echo", "Go HTTP frameworks"),
+    ("fiber", "Go HTTP frameworks"),
+    ("chi", "Go HTTP frameworks"),
+    ("gorilla", "Go HTTP frameworks"),
+    ("django", "Python frameworks"),
+    ("flask", "Python frameworks"),
+    ("fastapi", "Python frameworks"),
+    ("tornado", "Python frameworks"),
+    ("starlette", "Python frameworks"),
+    ("kubernetes", "Kubernetes 控制面/多集群"),
+    ("serialization", "序列化/编解码"),
+    ("protobuf", "序列化/编解码"),
+    ("jwt", "认证/令牌框架"),
+    ("kafka", "消息队列/缓存/NoSQL"),
+    ("taskqueue", "消息队列/缓存/NoSQL"),
+    ("redis", "消息队列/缓存/NoSQL"),
+    ("mongodb", "消息队列/缓存/NoSQL"),
+    ("cloudsdk", "云 SDK/对象存储"),
+    ("grpc", "RPC/服务间调用"),
+    ("xml", "XML 处理"),
+    ("spring", "JVM frameworks"),
+    ("micronaut", "JVM frameworks"),
+];
 
 /// Judge prompt — the core protocol (DESIGN.md §5). Everything the agent is
 /// given here is either deterministic evidence or runtime data.
@@ -184,6 +253,26 @@ pub fn judge_prompt(
     batch_context: &str,
     severity_scope: &str,
     hunt_memo: Option<&str>,
+) -> String {
+    judge_prompt_with(
+        info_md,
+        tech_tags,
+        batch_context,
+        severity_scope,
+        hunt_memo,
+        None,
+    )
+}
+
+/// 同 [`judge_prompt`]，`prompts_dir` 有值时技术栈 playbook 读用户覆盖。
+#[allow(clippy::too_many_arguments)]
+pub fn judge_prompt_with(
+    info_md: &str,
+    tech_tags: &[String],
+    batch_context: &str,
+    severity_scope: &str,
+    hunt_memo: Option<&str>,
+    prompts_dir: Option<&Path>,
 ) -> String {
     // 严重度范围是唯一的资源调节阀（深度永远全量）：
     //   high —— 高危及以上全契约（impact/preconditions/repro/证据链），其余精简一行
@@ -195,7 +284,7 @@ pub fn judge_prompt(
     };
     format!(
         include_str!("../assets/prompts/judge.md"),
-        highlights = with_memo(tech_highlights(tech_tags), hunt_memo),
+        highlights = with_memo(&tech_highlights_from(tech_tags, prompts_dir), hunt_memo),
         info_md = if info_md.trim().is_empty() {
             "(none)"
         } else {
@@ -278,10 +367,10 @@ mod tests {
     #[test]
     fn hunt_memo_is_appended_to_highlights() {
         let memo = "### 项目画像与狩猎重点（模型提取 · 仅注意力引导，不作证据）\n- 狩猎优先级：\n  1. 权重热更接口 —— 管理面未鉴权";
-        let s = with_memo(tech_highlights(&[]), Some(memo));
+        let s = with_memo(&tech_highlights(&[]), Some(memo));
         assert!(s.contains("项目画像与狩猎重点"));
         assert!(s.contains("权重热更接口"));
         // 无画像 = 原样
-        assert_eq!(with_memo("x".into(), None), "x");
+        assert_eq!(with_memo("x", None), "x");
     }
 }

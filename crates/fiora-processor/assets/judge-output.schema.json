@@ -1,0 +1,114 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["findings", "refusals"],
+  "properties": {
+    "findings": { "type": "array", "items": { "$ref": "#/$defs/finding" } },
+    "refusals": { "type": "array", "items": { "type": "string" } }
+  },
+  "$defs": {
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["slug", "category", "title", "severity", "file", "line",
+                   "sink_symbol", "enclosing_fn", "description", "impact",
+                   "preconditions", "reach_tier", "data_flow", "evidence",
+                   "verdict", "repro_pack"],
+      "properties": {
+        "slug": { "type": "string" },
+        "category": { "type": "string" },
+        "title": { "type": "string" },
+        "severity": { "type": "string", "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO", "HIGH_BUG", "BUG", "NONE"] },
+        "file": { "type": "string" },
+        "line": { "type": "integer", "minimum": 0 },
+        "sink_symbol": { "type": "string" },
+        "enclosing_fn": { "type": "string" },
+        "probe_shape": { "type": "string" },
+        "description": { "type": "string" },
+        "impact": { "type": "string" },
+        "preconditions": { "type": "array", "items": { "type": "string" } },
+        "reach_tier": { "type": "string", "enum": ["unconditional", "network", "deploy-mode", "supply-chain", "workflow"] },
+        "data_flow": { "type": "string" },
+        "evidence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["entries", "call_chain", "sources"],
+          "properties": {
+            "entries": { "type": "array", "items": { "$ref": "#/$defs/entry" } },
+            "call_chain": { "type": "array", "items": { "$ref": "#/$defs/hop" } },
+            "sources": { "type": "array", "items": { "$ref": "#/$defs/anchor" } }
+          }
+        },
+        "verdict": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["conclusion", "confidence", "evidence_ref", "reasoning", "rebuttals"],
+          "properties": {
+            "conclusion": { "type": "string", "enum": ["true-positive", "false-positive", "uncertain"] },
+            "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+            "evidence_ref": { "type": "string" },
+            "reasoning": { "type": "string" },
+            "rebuttals": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["parameterized", "reachable", "business_method",
+                           "allowed", "user_input_controlled", "protected_by_guard", "notes"],
+              "properties": {
+                "parameterized": { "type": ["boolean", "null"] },
+                "reachable": { "type": ["boolean", "null"] },
+                "business_method": { "type": ["boolean", "null"] },
+                "allowed": { "type": ["boolean", "null"] },
+                "user_input_controlled": { "type": ["boolean", "null"] },
+                "protected_by_guard": { "type": ["boolean", "null"] },
+                "notes": { "type": "string" }
+              }
+            }
+          }
+        },
+        "repro_pack": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["preconditions", "request", "expected", "actual", "status"],
+          "properties": {
+            "preconditions": { "type": "array", "items": { "type": "string" } },
+            "request": { "type": "string" },
+            "expected": { "type": "string" },
+            "actual": { "type": "string" },
+            "status": { "type": "string", "enum": ["verified", "inferred", "todo"] }
+          }
+        }
+      }
+    },
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["symbol", "file", "line"],
+      "properties": {
+        "symbol": { "type": "string" },
+        "file": { "type": "string" },
+        "line": { "type": "integer", "minimum": 0 },
+        "route": { "type": "string" }
+      }
+    },
+    "hop": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from", "to", "quality"],
+      "properties": {
+        "from": { "type": "string" },
+        "to": { "type": "string" },
+        "quality": { "type": "string", "enum": ["traced", "compiler", "llm", "unresolved"] }
+      }
+    },
+    "anchor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["symbol", "file", "line"],
+      "properties": {
+        "symbol": { "type": "string" },
+        "file": { "type": "string" },
+        "line": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

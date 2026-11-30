@@ -1,6 +1,6 @@
 {
   "name": "sqli-java-sprintf",
-  "description": "Java SQLi: concatenated Statement (CVE-2021-44228 \u751f\u6001\u5e38\u89c1)",
+  "description": "Java SQLi：查询参数经 UserSearchServlet 直达字符串拼接的 Statement.executeQuery（CVE-2021-44228 生态常见）",
   "expected": [
     {
       "file": "UserDao.java",

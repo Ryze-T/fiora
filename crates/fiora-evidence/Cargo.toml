@@ -8,6 +8,7 @@ description = "Fiora L2: evidence pre-assembly + three-elements completeness pro
 [dependencies]
 fiora-core = { path = "../fiora-core" }
 fiora-scanner = { path = "../fiora-scanner" }
+serde.workspace = true
 serde_json.workspace = true
 tree-sitter = "0.25"
 tree-sitter-go = "0.23"

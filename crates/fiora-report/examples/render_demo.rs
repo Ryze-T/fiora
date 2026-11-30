@@ -28,6 +28,7 @@ fn f(
         slug: category.into(),
         title: title.into(),
         severity: sev,
+        severity_source: fiora_core::SeveritySource::Judge,
         category: category.into(),
         file: "api/peer.go".into(),
         line: 88,
@@ -77,13 +78,16 @@ fn f(
             cost: None,
         }),
         verification: verified.then(|| fiora_core::Verification {
-            method: "agent-lab (canary 差分)".into(),
+            method: "trigger-prove".into(),
             pre_state: "static".into(),
             post_state: "confirmed".into(),
             verdict: "confirmed".into(),
             at: "2026-11-11".into(),
             notes: "canary 无害化验证，正控往返通过。".into(),
         }),
+        revalidated_at: None,
+        reach_tier: None,
+        verification_history: vec![],
     }
 }
 
@@ -138,7 +142,7 @@ fn main() {
             ],
             impact: "可获取云凭据并横向移动至任意代码执行。".into(),
             severity: Severity::Critical,
-            reach: fiora_core::ChainReach::TransportGap,
+            broken_by: None,
         }],
         evidence: vec![Evidence {
             id: "e-f1".into(),
@@ -189,6 +193,7 @@ fn main() {
         }],
         method_notes: vec!["规则通道 recall 100% 门禁通过（31 案例语料）".into()],
         cost_summary: Some("$0.42 · 121k tokens".into()),
+        diff: None,
     };
 
     let html = render_html(&d);

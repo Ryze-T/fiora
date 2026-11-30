@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use fiora_core::{id, Ledger};
+use fiora_core::id;
 use fiora_processor::ThinkingLevel;
 use fiora_scanner::{
     detect_tech, enumerate_surface, normalize, opengrep, RuleRegistry, SurfaceEntry,
@@ -23,10 +23,10 @@ pub(crate) fn cmd_run(
     no_ai: bool,
     severity: &str,
     explore_override: Option<usize>,
+    dry_run: bool,
 ) -> Result<(), String> {
     crate::support::validate_severity(severity)?;
-    // 深度永远全量（覆盖率是承诺）：探索预算=自动全量覆盖、多轮深挖默认开。
-    // 资源调节阀是 --severity（严重度范围），不是深度。
+    // 判定永远全量（每条候选都会拿到结论）；资源调节阀是 --severity（严重度范围）。
     let (explore_budget, explore_rounds): (Option<usize>, usize) = match explore_override {
         Some(0) => (Some(0), 2),
         Some(n) => (Some(n), 2),
@@ -34,20 +34,24 @@ pub(crate) fn cmd_run(
     };
     println!("== fiora run ==");
     cmd_scan(root)?;
+    if dry_run {
+        // 只做免费阶段 + 预算估算，不调任何模型：大仓库在第一笔消耗前知道规模。
+        return dry_run_estimate(root, explore_budget, severity);
+    }
     if no_ai {
         // 零模型也能出交付物：候选 → 证据骨架 → 报告。没跑判定就在报告的
         // provenance 里写清楚（账本阶段记录会自动体现）。
         println!("(ai stages skipped: scan + evidence + report)");
         cmd_evidence(root)?;
         // zero_model = true：这份报告不带模型作者，判定结论若有也来自账本旧记录
-        super::report::cmd_report_with(root, None, severity, None, None, true)?;
+        super::report::cmd_report_with(root, None, severity, None, None, true, false)?;
         return Ok(());
     }
     // L2 项目画像（Agent Native）：模型读仓库提取画像 + 历史 CVE 模式 + 狩猎优先级，
     // 落账后供判定/探索/组合三个会话复用；已存在则沿用（--refresh 重提）。
     let base = root.join(".fiora");
     if !base.join("profile.json").exists() {
-        match super::agent::cmd_profile(root, model.clone(), false) {
+        match super::profile::cmd_profile(root, model.clone(), false) {
             Ok(()) => {}
             Err(e) => println!("profile: 画像提取失败（{e}），继续无画像跑"),
         }
@@ -63,7 +67,7 @@ pub(crate) fn cmd_run(
                 None => "auto".to_string(),
             };
             println!("== explore (budget {label}, rounds {explore_rounds}) ==");
-            super::agent::cmd_explore(
+            super::explore::cmd_explore(
                 root,
                 b,
                 explore_rounds,
@@ -78,7 +82,6 @@ pub(crate) fn cmd_run(
     cmd_process(
         root, profile, model, thinking, None, workers, true, None, severity,
     )?;
-    cmd_chain(root)?;
     // 组合狩猎（super-0day 面）：发现之间找链——观察 ≥3 条时自动触发
     {
         let ledger = fiora_core::Ledger::open(root.join(".fiora")).map_err(|e| e.to_string())?;
@@ -91,8 +94,83 @@ pub(crate) fn cmd_run(
     }
     // 验证由工作台 Agent 完成（`fiora verify record` 回填），管线不再自动 prove。
     // 报告展示范围跟随 run 的 --severity（默认 high = 只看高危及以上）。
-    super::report::cmd_report(root, None, severity, None, None)?;
+    // run 默认带 diff：增量复跑时报告直接展示「自上一份以来的变化」。
+    super::report::cmd_report(root, None, severity, None, None, true)?;
     println!("== done ==");
+    Ok(())
+}
+
+/// `--dry-run`：scan 之后估算判定批次数、探索会话数与待复核发现数，不调模型。
+fn dry_run_estimate(
+    root: &Path,
+    explore_budget: Option<usize>,
+    severity: &str,
+) -> Result<(), String> {
+    let Repo { root, base, ledger } = Repo::open(root)?;
+    let source_files = fiora_core::fsutil::list_files(
+        &root,
+        &["go", "py", "ts", "tsx", "js", "jsx", "java", "kt"],
+    )
+    .map_err(|e| e.to_string())?
+    .len();
+    let mut covered = 0usize;
+    let mut candidates = 0usize;
+    for rel in ledger.list_files().map_err(|e| e.to_string())? {
+        if let Some(rec) = ledger.load_file(&rel).map_err(|e| e.to_string())? {
+            if !rec.candidates.is_empty() {
+                covered += 1;
+            }
+            candidates += rec.candidates.len();
+        }
+    }
+    let pending = ledger.pending().map_err(|e| e.to_string())?.len();
+    let judge_batches = pending.div_ceil(5);
+    let uncovered = source_files.saturating_sub(covered);
+    let sweep = super::explore::sweep_sessions(uncovered);
+    let explore_sessions = match explore_budget {
+        Some(0) => 0,
+        Some(n) => n,
+        None => {
+            sweep.min(super::explore::AUTO_SWEEP_CAP)
+                + sweep.min(super::explore::AUTO_SWEEP_CAP).div_ceil(2).max(1)
+        }
+    };
+    let leftover = uncovered.saturating_sub(
+        sweep.min(super::explore::AUTO_SWEEP_CAP) * super::explore::MODULES_PER_SESSION,
+    );
+    let findings = crate::support::findings(&ledger)?;
+    let need_revalidate = findings
+        .iter()
+        .filter(|f| f.revalidated_at.is_none() && f.severity.rank() >= 4)
+        .count();
+    let compose = if findings.len() >= 3 { 1 } else { 0 };
+
+    println!("== dry run（零模型，不调任何会话）==");
+    println!("source:   {source_files} 个源文件 · 规则候选 {candidates} 条（覆盖 {covered} 文件）");
+    println!("judge:    {pending} 个待判文件 → {judge_batches} 个判定会话（每批 5 文件）");
+    println!(
+        "explore:  {explore_sessions} 个探索会话（未覆盖 {uncovered} 文件{}）",
+        if leftover > 0 {
+            format!("，其中 {leftover} 个超出自动预算本轮不扫")
+        } else {
+            String::new()
+        }
+    );
+    println!("revalidate: {need_revalidate} 条高危发现待复核（每条 1 会话）");
+    println!(
+        "compose:  {compose} 个组合会话（观察 {} 条）",
+        findings.len()
+    );
+    println!(
+        "profile:  {}",
+        if base.join("profile.json").exists() {
+            "沿用既有画像（0 会话）"
+        } else {
+            "1 个画像会话"
+        }
+    );
+    println!("severity: 展示范围 `{severity}`（判定覆盖不受影响）");
+    println!("hint:     去掉 --dry-run 即按上述规模执行；收敛用 --explore <N> / --workers <N>。");
     Ok(())
 }
 
@@ -215,10 +293,22 @@ pub(crate) fn cmd_evidence(root: &Path) -> Result<(), String> {
         }
         per_file.push((rel, rec.candidates));
     }
+    let mut index_note = String::new();
     let map = if pending.is_empty() {
         Default::default()
     } else {
-        fiora_evidence::pre_assemble(&pending, &surface, &root)
+        let (m, idx) = fiora_evidence::pre_assemble_with_stats(&pending, &surface, &root);
+        index_note = format!(
+            " · callchain cache {}/{} hit{}",
+            idx.cache_hits,
+            idx.cache_hits + idx.cache_misses,
+            if idx.unparsed.is_empty() {
+                String::new()
+            } else {
+                format!(", {} unparsed", idx.unparsed.len())
+            }
+        );
+        m
     };
     for (rel, cands) in per_file {
         let mut updated = Vec::new();
@@ -236,7 +326,7 @@ pub(crate) fn cmd_evidence(root: &Path) -> Result<(), String> {
             .merge_candidates(&rel, updated)
             .map_err(|e| e.to_string())?;
     }
-    println!("evidence: {total} skeletons pre-assembled");
+    println!("evidence: {total} skeletons pre-assembled{index_note}");
     Ok(())
 }
 
@@ -287,6 +377,7 @@ pub(crate) fn cmd_process(
         budget_thinking: ThinkingLevel::Medium,
         revalidate,
         max_cost_usd,
+        lease_ttl: std::time::Duration::from_secs(600),
     };
     let run_id = format!(
         "run-{}",
@@ -325,19 +416,6 @@ pub(crate) fn cmd_process(
         summary.cost.usd,
         summary.cost.tokens_in,
         summary.cost.tokens_out
-    );
-    Ok(())
-}
-
-pub(crate) fn cmd_chain(root: &Path) -> Result<(), String> {
-    let root = root.canonicalize().map_err(|e| format!("root: {e}"))?;
-    let ledger = Ledger::open(root.join(".fiora")).map_err(|e| format!("ledger: {e}"))?;
-    let findings = crate::support::findings(&ledger)?;
-    let chains = fiora_processor::compose_chains(&findings);
-    let n = fiora_processor::persist_chains(&ledger, &chains).map_err(|e| e.to_string())?;
-    println!(
-        "chain: {n} chain(s) composed from {} finding(s)",
-        findings.len()
     );
     Ok(())
 }

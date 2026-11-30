@@ -4,13 +4,14 @@
 //! → 逐条确认会话（真追代码，判定契约输出）→ 存活者收编为 finding。
 //! `fiora run` 在链组装后自动触发（观察 ≥3 条时）。
 
-use crate::support::Repo;
+use crate::support::{dirs_fiora, Repo};
 use std::path::Path;
 
 use fiora_core::AgentProvenance;
 use fiora_processor::{
-    build_inventory, compose_prompt, compose_verify_prompt, into_core, json_repair_prompt,
-    parse_compositions, parse_judge_output, PiRequest, ThinkingLevel,
+    build_inventory, chain_from_composition, compose_verify_prompt, into_core, json_repair_prompt,
+    parse_compositions, parse_judge_output, persist_chains, CompositionKind, PiRequest,
+    ThinkingLevel,
 };
 
 pub(crate) fn cmd_compose(
@@ -42,7 +43,12 @@ pub(crate) fn cmd_compose(
 
     // 2) 组合会话：观察清单 → 组合假设
     let req = PiRequest {
-        prompt: compose_prompt(&inv, &tech, crate::support::hunt_memo(&base).as_deref()),
+        prompt: fiora_processor::compose_prompt_with(
+            &inv,
+            &tech,
+            crate::support::hunt_memo(&base).as_deref(),
+            Some(&dirs_fiora().join("prompts")),
+        ),
         model: model.clone(),
         thinking: Some(thinking),
         name: Some("fiora-composition".to_string()),
@@ -50,6 +56,8 @@ pub(crate) fn cmd_compose(
         system_prompt: None,
         timeout: None,
         tools: None,
+        json_schema: None,
+        force_schema_from_start: false,
     };
     let outcome = runner.run(&root, &req).map_err(|e| e.to_string())?;
     let mut comps = parse_compositions(&outcome.text).unwrap_or_default();
@@ -93,6 +101,8 @@ pub(crate) fn cmd_compose(
             system_prompt: None,
             timeout: None,
             tools: None,
+            json_schema: None,
+            force_schema_from_start: false,
         };
         let vout = runner.run(&root, &vreq).map_err(|e| e.to_string())?;
         // 逐条收容（设计纪律：单条裁决失败不得中止整场狩猎）
@@ -130,15 +140,50 @@ pub(crate) fn cmd_compose(
         };
         for jf in &output.findings {
             let mut f = into_core(jf, &agent);
-            // 组合发现的稳定身份：类别固定 composition，锚用 claim 前缀
+            // 组合发现的稳定身份：类别固定 composition，锚用 claim 前缀。
+            // 前缀 `comp` 与候选 id（`c`）区分——两者都是 12 位十六进制，
+            // 同前缀时账本里无法一眼分辨，也埋着碰撞隐患。
             f.id = fiora_core::id::stable_id(
-                "c",
+                "comp",
                 &["composition", &f.category, &f.sink_symbol, &f.enclosing_fn],
             );
+            // 与判定通道同一道门：机械核查（五族语义降级 + 已知洞标注）入库前应用。
+            let file_context = std::fs::read_to_string(root.join(&f.file)).unwrap_or_default();
+            fiora_processor::guard_check::apply_mechanical_review(&mut f, &file_context);
             let brief = format!("{:?}", f.severity);
             let title = f.title.clone();
             let id8 = f.id[..8].to_string();
-            ledger.upsert_finding(f).map_err(|e| e.to_string())?;
+            ledger
+                .upsert_finding(f.clone())
+                .map_err(|e| e.to_string())?;
+            // 存活的组合落成真实链：步骤 = 它引用的观察（账本里存在的那些）。
+            let step_ids: Vec<String> = comp["chain"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str())
+                        .filter(|id| !id.starts_with("lead-"))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let known: std::collections::HashSet<String> = ledger
+                .list_finding_ids()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .collect();
+            let pattern = match comp["pattern"].as_str().unwrap_or("") {
+                "privilege" => CompositionKind::Privilege,
+                "stacking" => CompositionKind::Stacking,
+                _ => CompositionKind::Dataflow,
+            };
+            if let Some(chain) = chain_from_composition(&f, pattern, &step_ids, &known) {
+                let n = persist_chains(&ledger, std::slice::from_ref(&chain))
+                    .map_err(|e| e.to_string())?;
+                if n > 0 {
+                    println!("  ⛓ 成链 {} ← {}", chain.title, step_ids.join(" + "));
+                }
+            }
             admitted += 1;
             println!("  ✓ 收编 {id8} [{brief}] {title}");
             audit_log.push_str(&format!("- 收编 {id8} [{brief}] {title}\n"));
@@ -170,7 +215,24 @@ pub(crate) fn cmd_compose(
     Ok(admitted)
 }
 
+/// 狩猎线索：读结构化 `hunt.json`（explore 落盘）。旧账本只有 `hunt.md` 时
+/// 回落到按行抓取（兼容 0.2.x），新账本不再解析自己写的 markdown。
 fn load_leads(base: &Path) -> Vec<String> {
+    let json_path = base.join("hunt.json");
+    if let Ok(text) = std::fs::read_to_string(&json_path) {
+        if let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&text) {
+            return items
+                .iter()
+                .filter_map(|v| {
+                    let file = v.get("file")?.as_str()?;
+                    let line = v.get("line")?.as_u64()?;
+                    let note = v.get("note").and_then(|n| n.as_str()).unwrap_or("");
+                    Some(format!("{file}:{line} {note}"))
+                })
+                .take(20)
+                .collect();
+        }
+    }
     std::fs::read_to_string(base.join("hunt.md"))
         .map(|t| {
             t.lines()

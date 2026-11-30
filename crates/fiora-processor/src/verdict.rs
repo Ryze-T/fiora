@@ -85,6 +85,10 @@ pub struct JudgeFinding {
     pub impact: Option<String>,
     #[serde(default)]
     pub preconditions: Vec<String>,
+    /// 可达性档位（模型输出的枚举，见 judge.md）：unconditional | network |
+    /// deploy-mode | supply-chain | workflow。非法值回落到关键词推断。
+    #[serde(default)]
+    pub reach_tier: Option<String>,
     #[serde(default)]
     pub data_flow: Option<String>,
     #[serde(default)]
@@ -128,12 +132,13 @@ pub struct JudgeAnchor {
 pub struct JudgeHop {
     pub from: String,
     pub to: String,
+    /// 缺省 = `llm`：模型没显式标注的跳不能冒充 traced（证据等级的诚实性）。
     #[serde(default = "default_quality")]
     pub quality: String,
 }
 
 fn default_quality() -> String {
-    "traced".to_string()
+    "llm".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -143,6 +148,9 @@ pub struct JudgeVerdict {
     pub confidence: String,
     #[serde(default)]
     pub evidence_ref: Option<String>,
+    /// 观测到的截断变体 `reb`（mimo 冷跑实测：key 被截成 3 个字母，内容完整）。
+    /// 只认这一个已观测到的形状，不发明别名体系。
+    #[serde(alias = "reb")]
     pub rebuttals: JudgeRebuttals,
     pub reasoning: String,
 }
@@ -167,6 +175,9 @@ pub struct JudgeRepro {
     pub preconditions: Vec<String>,
     pub request: String,
     pub expected: String,
+    /// 观测到的翻译变体 `实际`（冷跑实测 1/58：模型把 key 也中文化了，内容完整）。
+    /// 与 `reb` 同一纪律：只认这一个已观测到的形状。
+    #[serde(alias = "实际")]
     pub actual: String,
     #[serde(default = "default_repro_status")]
     pub status: String,
@@ -175,6 +186,17 @@ pub struct JudgeRepro {
 fn default_repro_status() -> String {
     "todo".to_string()
 }
+
+/// 判定输出的 JSON Schema（structured output 用）。与 `JudgeOutput` 的反序列化形状同源：
+/// 字段名、嵌套、枚举值都从这里来，prompt 里的示例只是它的一个实例。
+///
+/// 以 `include_str!` 内联的 JSON 文本存放（`json!` 宏在这么深的嵌套上会撞递归上限），
+/// 解析失败在编译期测试里兜住。
+pub fn judge_output_schema() -> serde_json::Value {
+    serde_json::from_str(JUDGE_OUTPUT_SCHEMA_JSON).expect("embedded judge schema is valid JSON")
+}
+
+const JUDGE_OUTPUT_SCHEMA_JSON: &str = include_str!("../assets/judge-output.schema.json");
 
 /// The full judge output: findings plus refusal log (no silent skips).
 #[derive(Debug, Clone, Deserialize)]
@@ -196,6 +218,14 @@ pub fn extract_json(text: &str) -> &str {
         .or_else(|| trimmed.strip_prefix("```"))
         .map(|s| s.strip_suffix("```").unwrap_or(s))
         .unwrap_or(trimmed);
+    // 部分网关把聊天模板的结束符（`<|im_end|>` 等）原样留在 content 里。它出现在
+    // JSON 之后，`rfind('}')` 本来就能跳过它；但若模型在 JSON **之前**也漏了模板
+    // 标记，`find('{')` 会把它包进来。先剥掉再定位。
+    let cleaned = cleaned
+        .split_once("<|im_end|>")
+        .map(|(a, _)| a)
+        .unwrap_or(cleaned)
+        .trim();
     let start = cleaned.find(['{', '[']);
     let end = cleaned.rfind(['}', ']']);
     match (start, end) {
@@ -265,6 +295,15 @@ fn validate(mut out: JudgeOutput) -> Result<JudgeOutput, String> {
         let conclusion = parse_conclusion(&f.verdict.conclusion)
             .map_err(|e| format!("finding '{}': {e}", f.title))?;
         parse_severity(&f.severity).map_err(|e| format!("finding '{}': {e}", f.title))?;
+        // 文风是报告契约的一部分（REPORT-TEMPLATE.md：中文短句分点）。判定层一次
+        // 写对，比跑完再花一轮模型调用 `refine`/`localize` 便宜；英文长句在这里
+        // 就触发修复轮，而不是流到报告里。
+        if let Some(field) = first_english_prose(f) {
+            return Err(format!(
+                "finding '{}': `{field}` must be written in Chinese (中文短句分点，每句 ≤25 字)",
+                f.title
+            ));
+        }
         // Anti-leak discipline (P2): a true-positive must carry a traced chain
         // and a reachable entry — otherwise demote, never accept blind.
         if conclusion == VerdictConclusion::TruePositive {
@@ -286,9 +325,34 @@ fn validate(mut out: JudgeOutput) -> Result<JudgeOutput, String> {
                 .as_ref()
                 .map(|e| !e.call_chain.is_empty())
                 .unwrap_or(false);
-            if !has_entry || !has_chain {
+            // 「三者齐备」是对**注入类**缺陷的要求：污点要从入口流到 sink。
+            // 硬编码凭据 / 弱加密 / TLS 校验禁用这类**状态型**缺陷没有数据流可言——
+            // 密钥写在仓库里就是泄露，不存在 entry→sink 链。冷跑实测：模型正确地判了
+            // 硬编码生产密钥为 TP，却因为「没有调用链」被拒，整案例 recall 归零。
+            // 状态型类别只要求 sink 锚点非空（上面已校验），不要求 entry/chain。
+            let state_like = is_state_like_category(&f.category);
+            if !state_like && (!has_entry || !has_chain) {
                 return Err(format!(
                     "finding '{}' claims true-positive without entry+call_chain evidence",
+                    f.title
+                ));
+            }
+            // 每一跳都必须显式标 `traced`：缺省的 `llm` 是模型没写 quality，
+            // 不能让真阳性挂在一条「未验证」的链上。
+            let untraced = f
+                .evidence
+                .as_ref()
+                .map(|e| {
+                    e.call_chain
+                        .iter()
+                        .filter(|h| h.quality != "traced" && h.quality != "compiler")
+                        .count()
+                })
+                .unwrap_or(0);
+            if untraced > 0 && !state_like {
+                return Err(format!(
+                    "finding '{}' has {untraced} call_chain hop(s) without quality \"traced\" \
+                     (every hop you confirmed with read/grep must say \"traced\")",
                     f.title
                 ));
             }
@@ -313,8 +377,80 @@ fn validate(mut out: JudgeOutput) -> Result<JudgeOutput, String> {
             }
         }
     }
-    out.findings.retain(|f| !f.title.trim().is_empty());
+    // 身份锚点为空（sink_symbol / enclosing_fn / file）的条目无法入账：稳定 id 由它们
+    // 推导，空锚点既不能合并也不能被评测/报告挂证据。此前只按空标题静默 retain 掉——
+    // 一条 CRITICAL 的 uncertain 就这样无声消失（冷跑实测：xxe-py-lxml 两条全丢）。
+    // 现在显式落进拒答日志：不静默丢，也不让空壳进账本。
+    let mut dropped = Vec::new();
+    out.findings.retain(|f| {
+        let anchored = !f.sink_symbol.trim().is_empty()
+            && !f.enclosing_fn.trim().is_empty()
+            && !f.file.trim().is_empty()
+            && !f.title.trim().is_empty();
+        if !anchored {
+            dropped.push(format!(
+                "finding dropped: empty identity anchor (sink_symbol/enclosing_fn/file/title) — title={:?} category={} severity={} conclusion={}",
+                f.title, f.category, f.severity, f.verdict.conclusion
+            ));
+        }
+        anchored
+    });
+    out.refusals.extend(dropped);
     Ok(out)
+}
+
+/// 状态型缺陷类别：没有数据流，泄露/误配本身即成立。三者齐备（entry × source × sink）
+/// 对它们不适用——这是判定契约里唯一一类豁免，词表保守，只收 CWE 明确的「状态」类。
+pub fn is_state_like_category(category: &str) -> bool {
+    let c = normalize_category(category);
+    matches!(
+        c.as_str(),
+        "hardcoded"
+            | "hardcoded-secret"
+            | "hardcoded-secrets"
+            | "hardcoded-credential"
+            | "secrets-exposure"
+            | "env-exposure"
+            | "secret-in-log"
+            | "weak-crypto"
+            | "tls"
+            | "insecure-tls"
+            | "tls-insecure"
+            | "missing-rate-limiting"
+            | "cors"
+            | "prototype-pollution"
+    ) || c.starts_with("hardcoded")
+        || c.starts_with("tls")
+        || c.starts_with("secret")
+}
+
+/// 文风门：可读字段里英文词占比过高 = 没按契约写中文。代码标识符、路径、
+/// 命令原样保留是允许的，所以只在「英文词数远多于中文字数」时判违约。
+fn first_english_prose(f: &JudgeFinding) -> Option<&'static str> {
+    let check = |text: &str| -> bool {
+        let han = text
+            .chars()
+            .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
+            .count();
+        let words = text
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| w.chars().count() >= 4)
+            .count();
+        han == 0 && words >= 4
+    };
+    if check(&f.title) {
+        return Some("title");
+    }
+    if check(&f.description) {
+        return Some("description");
+    }
+    if f.impact.as_deref().is_some_and(check) {
+        return Some("impact");
+    }
+    if check(&f.verdict.reasoning) {
+        return Some("verdict.reasoning");
+    }
+    None
 }
 
 pub fn parse_conclusion(s: &str) -> Result<VerdictConclusion, String> {
@@ -395,6 +531,97 @@ fn salvage_items(items: Vec<serde_json::Value>, out: &mut JudgeOutput) {
                 .push(format!("unparseable finding dropped to refusal log: {e}")),
         }
     }
+}
+
+/// 诊断（不修改输出）：回复里是否存在「`verdict` 未闭合就写 `repro_pack`」的错位。
+/// 返回该位置的字符偏移，供修复提示精确指位。只认 `},"repro_pack":{` 这个确定形状，
+/// 且要求它出现在字符串之外。
+pub fn missing_brace_before_repro(slice: &str) -> Option<usize> {
+    let bytes = slice.as_bytes();
+    let mut in_str = false;
+    let mut esc = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            // 是 key（后面紧跟冒号）才算字符串边界；否则可能是值字符串
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'}' && slice[i..].starts_with("},\"repro_pack\":{") {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 诊断（不修改输出）：`repro_pack` 是否被嵌进了 `verdict` 对象里（与 rebuttals 同级）。
+/// 冷跑实测的确定性错位：模型把 repro_pack 写在 verdict 内部，JSON 合法但顶层缺字段。
+pub fn repro_pack_nested_in_verdict(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    // 对象栈：每个元素记录「这个对象是不是 verdict」
+    let mut stack: Vec<bool> = Vec::new();
+    // 刚读到 `"verdict":` ，下一个 `{` 属于 verdict
+    let mut pending_verdict = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            // 读一个完整字符串（处理转义）
+            let start = i + 1;
+            let mut j = start;
+            let mut esc = false;
+            while j < bytes.len() {
+                if esc {
+                    esc = false;
+                } else if bytes[j] == b'\\' {
+                    esc = true;
+                } else if bytes[j] == b'"' {
+                    break;
+                }
+                j += 1;
+            }
+            let s = String::from_utf8_lossy(&bytes[start..j]).to_string();
+            let mut k = j + 1;
+            while k < bytes.len() && (bytes[k] as char).is_whitespace() {
+                k += 1;
+            }
+            let is_key = k < bytes.len() && bytes[k] == b':';
+            if is_key {
+                if s == "repro_pack" && stack.last() == Some(&true) {
+                    return true;
+                }
+                pending_verdict = s == "verdict";
+            }
+            i = j + 1;
+            continue;
+        }
+        match b {
+            b'{' => {
+                stack.push(pending_verdict);
+                pending_verdict = false;
+            }
+            b'}' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 /// 从（可能被截断的）文本中扫描出「完整的」finding 形状 JSON 对象——字符串感知
@@ -499,6 +726,7 @@ pub fn into_core(f: &JudgeFinding, agent: &AgentProvenance) -> Finding {
         slug: f.slug.clone(),
         title: f.title.clone(),
         severity: parse_severity(&f.severity).unwrap_or(Severity::Medium),
+        severity_source: fiora_core::SeveritySource::Judge,
         category,
         file: f.file.clone(),
         line: f.line,
@@ -530,6 +758,14 @@ pub fn into_core(f: &JudgeFinding, agent: &AgentProvenance) -> Finding {
         chain_ids: vec![],
         agent: Some(agent.clone()),
         verification: None,
+        verification_history: vec![],
+        revalidated_at: None,
+        // 模型输出的档位枚举；非法/缺失回落到关键词推断（消费方 `tier_of` 处理）
+        reach_tier: f
+            .reach_tier
+            .as_deref()
+            .filter(|t| fiora_core::family::parse_reach_tier(t).is_some())
+            .map(str::to_string),
     }
 }
 
@@ -646,17 +882,236 @@ mod anchor_tests {
     #[test]
     fn tp_without_identity_anchor_is_rejected() {
         // sink_symbol 为空的 TP 会被契约拒绝（稳定 id 无法锚定）
-        let text = r#"{"findings":[{"slug":"x","category":"ssrf","title":"T","severity":"HIGH","file":"a.go","line":1,"sink_symbol":"","enclosing_fn":"f","description":"d","evidence":{"entries":[{"symbol":"E","file":"r.go","line":1}],"call_chain":[{"from":"E","to":"sink"}]},"repro_pack":{"request":"curl x","expected":"y","actual":"z"},"verdict":{"conclusion":"true-positive","confidence":"high","reasoning":"r","rebuttals":{"parameterized":false,"reachable":true}}}]}"#;
+        let text = r#"{"findings":[{"slug":"x","category":"ssrf","title":"T","severity":"HIGH","file":"a.go","line":1,"sink_symbol":"","enclosing_fn":"f","description":"d","evidence":{"entries":[{"symbol":"E","file":"r.go","line":1}],"call_chain":[{"from":"E","to":"sink","quality":"traced"}]},"repro_pack":{"request":"curl x","expected":"y","actual":"z"},"verdict":{"conclusion":"true-positive","confidence":"high","reasoning":"r","rebuttals":{"parameterized":false,"reachable":true}}}]}"#;
         assert!(parse_judge_output(text).is_err());
     }
 
     #[test]
     fn tp_spelled_as_tp_does_not_bypass_the_contract() {
         // 模型写 "tp" 也是真阳性：身份锚点 / 证据 / impact / PoC 四道门必须同样生效
-        let text = r#"{"findings":[{"slug":"x","category":"ssrf","title":"T","severity":"HIGH","file":"a.go","line":1,"sink_symbol":"","enclosing_fn":"f","description":"d","evidence":{"entries":[{"symbol":"E","file":"r.go","line":1}],"call_chain":[{"from":"E","to":"sink"}]},"repro_pack":{"request":"curl x","expected":"y","actual":"z"},"verdict":{"conclusion":"tp","confidence":"high","reasoning":"r","rebuttals":{"parameterized":false,"reachable":true}}}]}"#;
+        let text = r#"{"findings":[{"slug":"x","category":"ssrf","title":"T","severity":"HIGH","file":"a.go","line":1,"sink_symbol":"","enclosing_fn":"f","description":"d","evidence":{"entries":[{"symbol":"E","file":"r.go","line":1}],"call_chain":[{"from":"E","to":"sink","quality":"traced"}]},"repro_pack":{"request":"curl x","expected":"y","actual":"z"},"verdict":{"conclusion":"tp","confidence":"high","reasoning":"r","rebuttals":{"parameterized":false,"reachable":true}}}]}"#;
         assert!(
             parse_judge_output(text).is_err(),
             "缩写 tp 不能绕过身份锚点契约"
+        );
+    }
+
+    #[test]
+    fn english_prose_violates_the_style_contract() {
+        // 文风门：英文长句触发修复轮，而不是流到报告里再花一轮 refine/localize。
+        let base = r#"{"findings":[{"slug":"x","category":"ssrf","title":"{title}","severity":"HIGH","file":"a.go","line":1,"sink_symbol":"http.Get","enclosing_fn":"f","description":"{desc}","impact":"{impact}","evidence":{"entries":[{"symbol":"E","file":"r.go","line":1}],"call_chain":[{"from":"E","to":"sink","quality":"traced"}]},"repro_pack":{"request":"curl x","expected":"y","actual":"z"},"verdict":{"conclusion":"true-positive","confidence":"high","reasoning":"{reason}","rebuttals":{"parameterized":false,"reachable":true}}}]}"#;
+        let ok = base
+            .replace("{title}", "Webhook 可请求任意地址")
+            .replace("{desc}", "用户 URL 直达 http.Get。\\n无内网校验。")
+            .replace("{impact}", "可访问内网元数据服务。")
+            .replace("{reason}", "白名单缺失，入口可达。");
+        assert!(
+            parse_judge_output(&ok).is_ok(),
+            "中文短句通过: {:?}",
+            parse_judge_output(&ok).err()
+        );
+        let english = base
+            .replace("{title}", "Server side request forgery in webhook handler")
+            .replace("{desc}", "用户 URL 直达 http.Get。")
+            .replace("{impact}", "可访问内网。")
+            .replace("{reason}", "白名单缺失。");
+        let err = parse_judge_output(&english).unwrap_err();
+        assert!(err.contains("`title` must be written in Chinese"), "{err}");
+        // 代码标识符/路径混排不算违约
+        let mixed = base
+            .replace("{title}", "Webhook 可请求任意地址")
+            .replace("{desc}", "用户 URL 直达 http.Get，经 fmt.Sprintf 拼接。")
+            .replace("{impact}", "可访问内网元数据服务。")
+            .replace("{reason}", "白名单缺失，入口可达。");
+        assert!(parse_judge_output(&mixed).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::parse_judge_output;
+
+    #[test]
+    fn truncated_reb_key_is_accepted_as_rebuttals() {
+        // 冷跑实测（mimo-v2.6-pro）：`"reb":{...}` 内容完整，只是 key 被截断。
+        // 此前整条 finding 以 missing field `rebuttals` 落入拒答日志，整案例 recall 归零。
+        let text = r#"{"findings":[{"slug":"x","category":"missing-auth","title":"导出接口无鉴权","severity":"HIGH","file":"a.py","line":3,"sink_symbol":"dump_all","enclosing_fn":"export","description":"无鉴权。","impact":"全量数据泄露。","preconditions":["默认可打"],"evidence":{"entries":[{"symbol":"GET /export","file":"a.py","line":3}],"call_chain":[{"from":"GET /export","to":"dump_all","quality":"traced"}]},"repro_pack":{"request":"curl /export","expected":"401","actual":"200","status":"inferred"},"verdict":{"conclusion":"true-positive","confidence":"high","reasoning":"无守卫。","reb":{"reachable":true,"notes":"n"}}}],"refusals":[]}"#;
+        let out = parse_judge_output(text).expect("truncated `reb` must parse as rebuttals");
+        assert_eq!(out.findings.len(), 1);
+        assert_eq!(out.findings[0].verdict.rebuttals.reachable, Some(true));
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::{judge_output_schema, parse_judge_output, JudgeOutput};
+
+    /// Schema 与反序列化形状必须同源：prompt 示例（judge.md 的输出块）既要能过
+    /// `parse_judge_output`，也要满足 schema；schema 的 required 必须覆盖结构体的
+    /// 必填字段，否则 structured output 会放行一个反序列化失败的回复。
+    #[test]
+    fn schema_required_keys_match_the_deserialization_shape() {
+        let schema = judge_output_schema();
+        let finding_required: Vec<&str> = schema["$defs"]["finding"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for k in [
+            "slug",
+            "category",
+            "title",
+            "severity",
+            "file",
+            "line",
+            "sink_symbol",
+            "enclosing_fn",
+            "description",
+            "verdict",
+        ] {
+            assert!(
+                finding_required.contains(&k),
+                "schema must require `{k}` (JudgeFinding needs it)"
+            );
+        }
+        let verdict_required: Vec<&str> = schema["$defs"]["finding"]["properties"]["verdict"]
+            ["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for k in ["conclusion", "confidence", "rebuttals", "reasoning"] {
+            assert!(
+                verdict_required.contains(&k),
+                "schema must require `verdict.{k}`"
+            );
+        }
+        // repro_pack 在 schema 里是必填：契约要求 TP 必带 PoC，解码期就把它钉住
+        assert!(finding_required.contains(&"repro_pack"));
+        assert!(finding_required.contains(&"impact"));
+        assert!(finding_required.contains(&"evidence"));
+    }
+
+    #[test]
+    fn a_schema_shaped_reply_passes_the_contract_parser() {
+        let reply = serde_json::json!({
+            "findings": [{
+                "slug": "ssrf", "category": "ssrf", "title": "Webhook 可请求任意地址",
+                "severity": "HIGH", "file": "a.go", "line": 7, "sink_symbol": "http.Get",
+                "enclosing_fn": "webhook", "probe_shape": "http.Get(u)",
+                "description": "用户 URL 直达 http.Get。", "impact": "可访问内网。",
+                "preconditions": ["默认可打"], "reach_tier": "unconditional",
+                "data_flow": "POST /hook -> webhook -> http.Get",
+                "evidence": {
+                    "entries": [{"symbol": "POST /hook", "file": "a.go", "line": 3, "route": "/hook"}],
+                    "call_chain": [{"from": "POST /hook", "to": "http.Get", "quality": "traced"}],
+                    "sources": [{"symbol": "u", "file": "a.go", "line": 4}]
+                },
+                "verdict": {
+                    "conclusion": "true-positive", "confidence": "high", "evidence_ref": "auto",
+                    "reasoning": "白名单缺失。",
+                    "rebuttals": {"parameterized": false, "reachable": true, "business_method": false,
+                                  "allowed": false, "user_input_controlled": true,
+                                  "protected_by_guard": false, "notes": "n"}
+                },
+                "repro_pack": {"preconditions": [], "request": "curl /hook?url=x", "expected": "拒绝",
+                               "actual": "内网可达", "status": "inferred"}
+            }],
+            "refusals": []
+        });
+        let out: JudgeOutput =
+            serde_json::from_value(reply.clone()).expect("schema-shaped reply deserializes");
+        assert_eq!(out.findings.len(), 1);
+        assert!(
+            parse_judge_output(&reply.to_string()).is_ok(),
+            "and passes the contract"
+        );
+    }
+}
+
+#[cfg(test)]
+mod extract_tests {
+    use super::extract_json;
+
+    #[test]
+    fn chat_template_end_sentinel_is_stripped() {
+        // 实测（mimo 网关 + structured output）：content 末尾带 `<|im_end|>`，
+        // `json.loads` 报 Extra data。定位到最外层 `}` 即可。
+        let t = r#"{"findings":[],"refusals":[]}<|im_end|>"#;
+        assert_eq!(extract_json(t), r#"{"findings":[],"refusals":[]}"#);
+        let t2 = "prefix text {\"a\":1}<|im_end|> trailing";
+        assert_eq!(extract_json(t2), "{\"a\":1}");
+    }
+}
+
+#[cfg(test)]
+mod anchor_drop_tests {
+    use super::parse_judge_output;
+
+    #[test]
+    fn empty_anchor_finding_is_refused_not_silently_dropped() {
+        // 冷跑实测（mimo + structured output）：uncertain 条目所有锚点字段为空字符串。
+        // 此前被 retain 静默丢弃，账本里连一行痕迹都没有。
+        let text = r#"{"findings":[{"slug":"xxe","category":"xxe","title":"","severity":"CRITICAL","file":"","line":0,"sink_symbol":"","enclosing_fn":"","description":"d","impact":"i","preconditions":[],"reach_tier":"workflow","data_flow":"","evidence":{"entries":[],"call_chain":[],"sources":[]},"verdict":{"conclusion":"uncertain","confidence":"medium","evidence_ref":"","reasoning":"r","rebuttals":{"parameterized":null,"reachable":null,"business_method":null,"allowed":null,"user_input_controlled":null,"protected_by_guard":null,"notes":""}},"repro_pack":{"preconditions":[],"request":"","expected":"","actual":"","status":"todo"}}],"refusals":[]}"#;
+        let out = parse_judge_output(text).unwrap();
+        assert!(
+            out.findings.is_empty(),
+            "empty anchor must not enter the ledger"
+        );
+        assert_eq!(out.refusals.len(), 1, "but it must leave a trace");
+        assert!(
+            out.refusals[0].contains("empty identity anchor"),
+            "{}",
+            out.refusals[0]
+        );
+        assert!(
+            out.refusals[0].contains("CRITICAL"),
+            "severity visible in the refusal"
+        );
+    }
+}
+
+#[cfg(test)]
+mod state_like_tests {
+    use super::{is_state_like_category, parse_judge_output};
+
+    #[test]
+    fn hardcoded_secret_is_true_positive_without_a_call_chain() {
+        // 冷跑实测：模型正确判硬编码生产密钥为 TP，却因「没有 entry+call_chain」被拒。
+        // 状态型缺陷没有数据流可言，三者齐备对它不适用。
+        let text = r#"{"findings":[{"slug":"hardcoded-secret","category":"hardcoded","title":"支付网关生产密钥硬编码","severity":"CRITICAL","file":"config.py","line":3,"sink_symbol":"Config.api_key","enclosing_fn":"Config","description":"生产支付网关 API 密钥写在源码里。","impact":"拿到仓库即可冒充商户结算。","preconditions":["能读到仓库"],"reach_tier":"unconditional","evidence":{"entries":[],"call_chain":[],"sources":[]},"verdict":{"conclusion":"true-positive","confidence":"high","evidence_ref":"auto","reasoning":"硬编码密钥不依赖注入三要素，泄露即成立。","rebuttals":{"parameterized":null,"reachable":true,"business_method":false,"allowed":null,"user_input_controlled":null,"protected_by_guard":false,"notes":"无 env/vault 读取"}},"repro_pack":{"preconditions":[],"request":"grep -n 'sk_prod_' config.py","expected":"密钥不在源码里","actual":"明文密钥","status":"verified"}}],"refusals":[]}"#;
+        let out = parse_judge_output(text).expect("state-like TP must not require a call chain");
+        assert_eq!(out.findings.len(), 1);
+        assert!(out.refusals.is_empty());
+    }
+
+    #[test]
+    fn injection_still_requires_the_chain() {
+        // 豁免只给状态型：注入类没有链仍然拒。
+        let text = r#"{"findings":[{"slug":"sqli","category":"sqli","title":"拼接 SQL","severity":"HIGH","file":"a.py","line":3,"sink_symbol":"cur.execute","enclosing_fn":"login","description":"拼接。","impact":"拖库。","evidence":{"entries":[],"call_chain":[],"sources":[]},"verdict":{"conclusion":"true-positive","confidence":"high","evidence_ref":"auto","reasoning":"r","rebuttals":{"reachable":true}}}],"refusals":[]}"#;
+        assert!(parse_judge_output(text).is_err());
+        assert!(is_state_like_category("hardcoded"));
+        assert!(is_state_like_category("Hardcoded_Secrets"));
+        assert!(is_state_like_category("tls-insecure"));
+        assert!(!is_state_like_category("sqli"));
+        assert!(!is_state_like_category("auth-bypass"));
+    }
+}
+
+#[cfg(test)]
+mod repro_alias_tests {
+    use super::parse_judge_output;
+
+    #[test]
+    fn translated_actual_key_is_accepted() {
+        // 冷跑实测：模型把 repro_pack.actual 的 key 也中文化成「实际」，整条 TP 被拒。
+        let text = r#"{"findings":[{"slug":"xxe","category":"xxe","title":"/import 入口 XML 未加固解析致 XXE","severity":"HIGH","file":"XmlImport.java","line":8,"sink_symbol":"DocumentBuilder.parse","enclosing_fn":"XmlImport.parse","description":"未加固。","impact":"可读本地文件。","preconditions":["默认可打"],"reach_tier":"unconditional","evidence":{"entries":[{"symbol":"POST /import","file":"XmlImportServlet.java","line":10}],"call_chain":[{"from":"POST /import","to":"DocumentBuilder.parse","quality":"traced"}],"sources":[]},"verdict":{"conclusion":"true-positive","confidence":"high","evidence_ref":"auto","reasoning":"三要素齐备。","rebuttals":{"reachable":true,"notes":"n"}},"repro_pack":{"preconditions":[],"request":"curl -X POST /import --data @xxe.xml","expected":"400","实际":"imported","status":"inferred"}}],"refusals":[]}"#;
+        let out = parse_judge_output(text).expect("translated `实际` must parse as `actual`");
+        assert_eq!(
+            out.findings[0].repro_pack.as_ref().unwrap().actual,
+            "imported"
         );
     }
 }

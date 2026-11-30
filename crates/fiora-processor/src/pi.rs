@@ -72,6 +72,13 @@ pub struct PiRequest {
     pub timeout: Option<Duration>,
     /// Tool allowlist; None = read-only audit tools (judge default).
     pub tools: Option<String>,
+    /// 最终回答的 JSON Schema（structured output）。有值时给 pi 挂上
+    /// `assets/pi/json-schema.mjs` 扩展：在**已出现过工具结果**的回合注入
+    /// `response_format: json_schema`，解码期保证合法 JSON。首轮不注入，模型仍可发
+    /// tool_calls（实测 JSON 模式下部分模型不再发工具调用）。
+    pub json_schema: Option<serde_json::Value>,
+    /// 修复轮专用：从第一轮就套 schema（模型只需重发 JSON，不会读码）。
+    pub force_schema_from_start: bool,
 }
 
 impl PiRequest {
@@ -93,6 +100,8 @@ impl PiRequest {
             system_prompt: None,
             timeout: None,
             tools: None,
+            json_schema: None,
+            force_schema_from_start: false,
         }
     }
 }
@@ -182,6 +191,25 @@ impl PiRunner {
             .arg("--tools")
             .arg(self_tools(req))
             .current_dir(cwd);
+        if let Some(schema) = &req.json_schema {
+            // 扩展文件随二进制走：写到会话目录旁的临时位置（include_str! 内联）。
+            let ext_dir = cwd.join(".fiora").join("cache").join("pi-ext");
+            let _ = std::fs::create_dir_all(&ext_dir);
+            let ext_path = ext_dir.join("json-schema.mjs");
+            if std::fs::write(&ext_path, JSON_SCHEMA_EXT).is_ok() {
+                cmd.arg("--extension").arg(&ext_path);
+                cmd.env(
+                    "FIORA_JSON_SCHEMA",
+                    serde_json::to_string(schema).unwrap_or_default(),
+                );
+                // 修复轮是全新会话：上一轮的最终回答以「Previous reply」形式出现在 prompt 里，
+                // 模型不需要再读码，只需重发 JSON。此时从第一轮就套 schema 是安全的，
+                // 也是必要的（修复轮的输出同样必须合法）。
+                if req.force_schema_from_start {
+                    cmd.env("FIORA_JSON_SCHEMA_FROM_START", "1");
+                }
+            }
+        }
         if let Some(m) = &req.model {
             cmd.arg("--model").arg(m);
         }
@@ -241,6 +269,9 @@ impl PiRunner {
         Ok(outcome)
     }
 }
+
+/// pi 扩展源码（内联）：在已出现工具结果的回合注入 `response_format: json_schema`。
+pub const JSON_SCHEMA_EXT: &str = include_str!("../assets/pi/json-schema.mjs");
 
 /// 错误详情摘录：空 stderr 也要明说，不能输出一片空白让人无从排查。
 fn excerpt(stderr: &str) -> String {

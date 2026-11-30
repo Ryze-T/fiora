@@ -15,7 +15,7 @@ use fiora_core::{CallHop, HopQuality};
 
 // ---------- IR（自有数据，零生命周期）----------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 enum IrExpr {
     Var(String),
     /// 内置 source（r.URL.Query().Get / FormValue / os.Getenv …）
@@ -27,14 +27,14 @@ enum IrExpr {
     Unknown,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 enum IrTarget {
     Var(String),
     /// 字段赋值（c.Args = …）：对象整体染污
     Field(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct CallSite {
     callee: String,
     recv: Option<IrExpr>,
@@ -42,13 +42,13 @@ struct CallSite {
     line: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct IrAssign {
     left: IrTarget,
     right: IrExpr,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct IrFn {
     id: String,
     name: String,
@@ -71,6 +71,9 @@ pub struct CallIndex {
     /// 反向邻接：被调函数 -> 边下标（BFS 从这里走，不再全边扫描）
     by_callee: HashMap<String, Vec<usize>>,
     pub unparsed: Vec<String>,
+    /// 单文件抽取缓存命中 / 未命中数（诊断用）。
+    pub cache_hits: usize,
+    pub cache_misses: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1088,7 +1091,10 @@ impl CallIndex {
         let mut idx = CallIndex::default();
         let mut files = Vec::new();
         collect_source_files(root, &mut files);
+        let cache_dir = root.join(".fiora").join("cache").join("callchain");
         let mut parser = tree_sitter::Parser::new();
+        let mut hits = 0usize;
+        let mut misses = 0usize;
 
         for path in &files {
             let Ok(bytes) = std::fs::read(path) else {
@@ -1104,20 +1110,35 @@ impl CallIndex {
                 idx.unparsed.push(rel);
                 continue;
             };
-            let lang_res = parser.set_language(&grammar);
-            if lang_res.is_err() {
-                idx.unparsed.push(rel);
-                continue;
-            }
-            let Some(tree) = parser.parse(&src, None) else {
-                idx.unparsed.push(rel);
-                continue;
-            };
             let pkg = Path::new(&rel)
                 .parent()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default();
-            for f in extract_fns(&src, tree.root_node(), &rel, &pkg, lane) {
+            // 按内容哈希缓存单文件抽取结果：断点续跑 / 增量复跑时未改动的文件
+            // 不再重新 tree-sitter 解析（大仓上 evidence 阶段的主要耗时）。
+            let digest = content_hash(&src);
+            let cached: Option<Vec<IrFn>> = read_cache(&cache_dir, &digest);
+            let fns = match cached {
+                Some(f) if f.iter().all(|x| x.file == rel) => {
+                    hits += 1;
+                    f
+                }
+                _ => {
+                    misses += 1;
+                    if parser.set_language(&grammar).is_err() {
+                        idx.unparsed.push(rel);
+                        continue;
+                    }
+                    let Some(tree) = parser.parse(&src, None) else {
+                        idx.unparsed.push(rel);
+                        continue;
+                    };
+                    let f = extract_fns(&src, tree.root_node(), &rel, &pkg, lane);
+                    write_cache(&cache_dir, &digest, &f);
+                    f
+                }
+            };
+            for f in fns {
                 // 调用边（实参污点在摘要里独立算——这里仅记录边与形参直传）
                 // 边由流摘要构建：形参/Source → 实参位（含派生污点）
                 let summary = summarize_fn(&f);
@@ -1170,6 +1191,8 @@ impl CallIndex {
             idx.calls.push(e);
         }
         idx.by_callee = by_callee;
+        idx.cache_hits = hits;
+        idx.cache_misses = misses;
         idx
     }
 
@@ -1328,6 +1351,33 @@ impl CallIndex {
             } else {
                 Some("chain did not close at an entry/source (2-3 hop budget)".into())
             },
+        }
+    }
+}
+
+/// 内容哈希（FNV-1a 64 位，足够做缓存键；不是安全用途）。
+fn content_hash(text: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in text.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+fn read_cache(dir: &Path, digest: &str) -> Option<Vec<IrFn>> {
+    let bytes = std::fs::read(dir.join(format!("{digest}.json"))).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn write_cache(dir: &Path, digest: &str, fns: &[IrFn]) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    if let Ok(json) = serde_json::to_vec(fns) {
+        let tmp = dir.join(format!(".{digest}.tmp"));
+        if std::fs::write(&tmp, &json).is_ok() {
+            let _ = std::fs::rename(&tmp, dir.join(format!("{digest}.json")));
         }
     }
 }

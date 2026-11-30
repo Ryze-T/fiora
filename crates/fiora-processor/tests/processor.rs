@@ -92,6 +92,8 @@ fn runner_fails_loudly_when_the_model_returned_nothing() {
                 system_prompt: None,
                 timeout: None,
                 tools: None,
+                json_schema: None,
+                force_schema_from_start: false,
             },
         )
         .expect_err("空回答 + provider 错误必须硬失败");
@@ -116,6 +118,8 @@ fn runner_invokes_pi_and_parses_outcome() {
         system_prompt: None,
         timeout: Some(Duration::from_secs(5)),
         tools: None,
+        json_schema: None,
+        force_schema_from_start: false,
     };
     let out = runner.run(dir.path(), &req).unwrap();
     assert_eq!(out.session_id.as_deref(), Some("sess-42"));

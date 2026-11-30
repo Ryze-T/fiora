@@ -1,6 +1,6 @@
 {
   "name": "xxe-java-dom",
-  "description": "Java XXE: DocumentBuilderFactory without entity hardening (CVE-2023-21930 \u7c7b)",
+  "description": "Java XXE：请求体 XML 经 XmlImportServlet 直达未加固的 DocumentBuilder（CVE-2023-21930 类）",
   "expected": [
     {
       "file": "XmlImport.java",

@@ -16,9 +16,10 @@ pub mod trace;
 pub mod verdict;
 
 pub use bootstrap::{patch_models_json, protocol_for, provider_env_for, spawn_env};
-pub use chain::{compose_chains, persist_chains};
+pub use chain::{chain_from_composition, persist_chains, CompositionKind};
 pub use compose::{
-    build_inventory, compose_prompt, compose_verify_prompt, parse_compositions, Observation,
+    build_inventory, compose_prompt, compose_prompt_with, compose_verify_prompt,
+    parse_compositions, Observation,
 };
 pub mod profiling;
 pub use pi::{parse_event_stream, PiError, PiOutcome, PiRequest, PiRunner, ThinkingLevel};

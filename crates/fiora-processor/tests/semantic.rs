@@ -119,3 +119,37 @@ fn a_session_without_coverage_accounts_is_unverified_not_swept() {
     assert_eq!(report.sessions_unverified, 1, "空手而归 = 覆盖未验证");
     assert_eq!(report.swept_modules, 0);
 }
+
+#[test]
+fn session_plan_is_coverage_first_and_reports_dropped_hypotheses() {
+    use fiora_processor::semantic::{build_session_plan, ExploreBudget, HuntHypothesis};
+    let uncovered: Vec<String> = (0..20).map(|i| format!("pkg/m{i}.go")).collect();
+    let budget = ExploreBudget {
+        max_sessions: 3,
+        modules_per_session: 8,
+    };
+    let hyps: Vec<HuntHypothesis> = (0..5)
+        .map(|i| HuntHypothesis {
+            id: format!("H{i}"),
+            area: "a".into(),
+            claim: "c".into(),
+            targets: vec![],
+            priority: 1,
+        })
+        .collect();
+    let plan = build_session_plan("BASE", &uncovered, &[], &budget, Some(&hyps));
+    // 盲扫先拿满额：20 文件 / 8 = 3 会话，假设会话没有剩余预算 → 全部报告丢弃
+    assert_eq!(plan.sessions.len(), 3);
+    assert_eq!(plan.sessions.iter().map(|(n, _)| *n).sum::<usize>(), 20);
+    assert_eq!(plan.hypotheses_dropped, 5, "预算不足必须如实报告，不能静默");
+    assert!(plan.sessions[0].1.starts_with("BASE"));
+
+    // 预算充足时假设会话拿到剩余额度
+    let big = ExploreBudget {
+        max_sessions: 6,
+        modules_per_session: 8,
+    };
+    let plan = build_session_plan("BASE", &uncovered, &[], &big, Some(&hyps));
+    assert_eq!(plan.sessions.len(), 6);
+    assert_eq!(plan.hypotheses_dropped, 0);
+}

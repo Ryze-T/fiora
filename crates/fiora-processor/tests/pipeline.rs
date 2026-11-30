@@ -8,12 +8,12 @@ use std::path::PathBuf;
 use fiora_core::id::candidate_id;
 use fiora_core::{Candidate, CandidateChannel, FileStatus, Ledger, Severity, VerdictConclusion};
 use fiora_processor::{
-    compose_chains, parse_judge_output, persist_chains, process_pending, PiRunner, ProcessConfig,
-    ThinkingLevel,
+    chain_from_composition, parse_judge_output, persist_chains, process_pending, CompositionKind,
+    PiRunner, ProcessConfig, ThinkingLevel,
 };
 use tempfile::TempDir;
 
-const JUDGE_PAYLOAD: &str = r#"{"findings":[{"slug":"sqli-sprintf-into-where","category":"sqli","title":"SQL injection in QueryUser","severity":"HIGH","file":"api/vuln.go","line":12,"sink_symbol":"db.Exec","enclosing_fn":"QueryUser","description":"user input q flows into raw SQL via fmt.Sprintf","impact":"攻击者可拖库、篡改任意用户数据","data_flow":"POST /login -> QueryUser -> db.Exec","evidence":{"entries":[{"symbol":"POST /login","file":"api/routes.go","line":5,"route":"/login"}],"call_chain":[{"from":"POST /login","to":"QueryUser","quality":"traced"},{"from":"QueryUser","to":"db.Exec","quality":"traced"}],"sources":[{"symbol":"q","file":"api/vuln.go","line":11}]},"verdict":{"conclusion":"true-positive","confidence":"high","evidence_ref":"auto","reasoning":"every rebuttal fails: raw string interpolation, reachable from POST /login, user-controlled q","rebuttals":{"parameterized":false,"reachable":true,"business_method":false,"allowed":false,"user_input_controlled":true,"protected_by_guard":false,"notes":"db.Exec receives fmt.Sprintf output"}},"repro_pack":{"preconditions":["valid session"],"request":"curl -X POST /login --data \"name=x' OR 1=1--\"","expected":"empty result","actual":"full table dump","status":"inferred"}}],"refusals":[]}"#;
+const JUDGE_PAYLOAD: &str = r#"{"findings":[{"slug":"sqli-sprintf-into-where","category":"sqli","title":"QueryUser 存在 SQL 注入","severity":"HIGH","file":"api/vuln.go","line":12,"sink_symbol":"db.Exec","enclosing_fn":"QueryUser","description":"用户输入 q 经 fmt.Sprintf 拼进原始 SQL。\n未参数化。","impact":"攻击者可拖库、篡改任意用户数据","data_flow":"POST /login -> QueryUser -> db.Exec","evidence":{"entries":[{"symbol":"POST /login","file":"api/routes.go","line":5,"route":"/login"}],"call_chain":[{"from":"POST /login","to":"QueryUser","quality":"traced"},{"from":"QueryUser","to":"db.Exec","quality":"traced"}],"sources":[{"symbol":"q","file":"api/vuln.go","line":11}]},"verdict":{"conclusion":"true-positive","confidence":"high","evidence_ref":"auto","reasoning":"六问全部不成立：字符串拼接、POST /login 可达、q 用户可控","rebuttals":{"parameterized":false,"reachable":true,"business_method":false,"allowed":false,"user_input_controlled":true,"protected_by_guard":false,"notes":"db.Exec receives fmt.Sprintf output"}},"repro_pack":{"preconditions":["valid session"],"request":"curl -X POST /login --data \"name=x' OR 1=1--\"","expected":"empty result","actual":"full table dump","status":"inferred"}}],"refusals":[]}"#;
 
 const REVALIDATE_PAYLOAD: &str = r#"{"conclusion":"false-positive","confidence":"high","reasoning":"the value comes from a validated internal config, not user input; original claim of user control was wrong","rebuttals":{"parameterized":null,"reachable":true,"business_method":null,"allowed":null,"user_input_controlled":false,"protected_by_guard":null,"notes":"re-traced the source: it is config.Get, not request input"}}"#;
 
@@ -163,112 +163,96 @@ fn pipeline_end_to_end_judge_and_revalidate_flip() {
 }
 
 #[test]
-fn chain_engine_composes_and_persists() {
+fn chain_from_composition_only_references_real_findings() {
     let dir = TempDir::new().unwrap();
     let ledger = Ledger::open(dir.path().join(".fiora")).unwrap();
 
-    let tp =
-        |category: &str, title: &str, file: &str, sev: Severity, desc: &str| fiora_core::Finding {
-            id: fiora_core::id::finding_id(category, "sink", title),
-            slug: category.to_string(),
-            title: title.to_string(),
-            severity: sev,
-            category: category.to_string(),
-            file: file.to_string(),
-            line: 1,
-            end_line: None,
-            sink_symbol: "sink".to_string(),
-            probe_shape: None,
-            enclosing_fn: title.to_string(),
-            description: desc.to_string(),
-            impact: None,
-            preconditions: vec![],
-            data_flow: None,
+    let tp = |category: &str, title: &str, file: &str, sev: Severity| fiora_core::Finding {
+        id: fiora_core::id::finding_id(category, "sink", title),
+        slug: category.to_string(),
+        title: title.to_string(),
+        severity: sev,
+        severity_source: fiora_core::SeveritySource::Judge,
+        category: category.to_string(),
+        file: file.to_string(),
+        line: 1,
+        end_line: None,
+        sink_symbol: "sink".to_string(),
+        enclosing_fn: title.to_string(),
+        probe_shape: None,
+        description: String::new(),
+        impact: None,
+        preconditions: vec![],
+        data_flow: None,
+        evidence_ref: None,
+        repro_pack: None,
+        verdict: Some(fiora_core::Verdict {
+            conclusion: VerdictConclusion::TruePositive,
+            confidence: fiora_core::Confidence::High,
             evidence_ref: None,
-            repro_pack: None,
-            verdict: Some(fiora_core::Verdict {
-                conclusion: VerdictConclusion::TruePositive,
-                confidence: fiora_core::Confidence::High,
-                evidence_ref: None,
-                reasoning: "r".to_string(),
-                rebuttals: fiora_core::RebuttalAnswers {
-                    parameterized: Some(false),
-                    reachable: Some(true),
-                    business_method: Some(false),
-                    allowlisted: Some(false),
-                    user_input_controlled: Some(true),
-                    protected_by_guard: Some(false),
-                    notes: String::new(),
-                },
-            }),
-            chain_ids: vec![],
-            agent: None,
-            verification: None,
-        };
-
-    let findings = vec![
-        // capability stacking: credential read + SSRF
-        tp(
-            "secrets-exposure",
-            "Hardcoded admin token in config loader",
-            "config/load.go",
-            Severity::High,
-            "reads admin token",
-        ),
-        tp(
-            "ssrf",
-            "User-controlled URL fetch in webhook proxy",
-            "api/proxy.go",
-            Severity::High,
-            "fetch() with user URL",
-        ),
-        // privilege progression: IDOR read + write endpoint without auth
-        tp(
-            "acl-check",
-            "acl gap: read owner via /profile",
-            "api/profile.go",
-            Severity::Medium,
-            "read other owner data",
-        ),
-        tp(
-            "missing-auth",
-            "write endpoint without auth",
-            "api/admin.go",
-            Severity::Medium,
-            "POST update without auth",
-        ),
-    ];
-
-    let chains = compose_chains(&findings);
-    assert!(
-        chains
-            .iter()
-            .any(|c| c.pattern == fiora_core::ChainPattern::Stacking),
-        "stacking chain expected"
+            reasoning: "r".to_string(),
+            rebuttals: fiora_core::RebuttalAnswers {
+                parameterized: Some(false),
+                reachable: Some(true),
+                business_method: Some(false),
+                allowlisted: Some(false),
+                user_input_controlled: Some(true),
+                protected_by_guard: Some(false),
+                notes: String::new(),
+            },
+        }),
+        chain_ids: vec![],
+        agent: None,
+        verification: None,
+        verification_history: vec![],
+        revalidated_at: None,
+        reach_tier: None,
+    };
+    let a = tp("ssrf", "webhook SSRF", "api/proxy.go", Severity::High);
+    let b = tp(
+        "path-traversal",
+        "任意文件写",
+        "api/files.go",
+        Severity::High,
     );
-    assert!(
-        chains
-            .iter()
-            .any(|c| c.pattern == fiora_core::ChainPattern::Privilege),
-        "privilege chain expected"
-    );
-    // two HIGH steps escalate to CRITICAL chain severity
-    let stacking = chains
-        .iter()
-        .find(|c| c.pattern == fiora_core::ChainPattern::Stacking)
-        .unwrap();
-    assert_eq!(stacking.severity, Severity::Critical);
-    assert_eq!(stacking.steps.len(), 2);
-
-    for f in &findings {
+    for f in [&a, &b] {
         ledger.upsert_finding(f.clone()).unwrap();
     }
-    let n = persist_chains(&ledger, &chains).unwrap();
-    assert_eq!(n, chains.len());
-    assert_eq!(ledger.list_chain_ids().unwrap().len(), chains.len());
-    // findings are linked back into their chains (additive union)
-    let linked = ledger.load_finding(&findings[0].id).unwrap().unwrap();
-    assert!(!linked.chain_ids.is_empty());
+    let known: std::collections::HashSet<String> =
+        ledger.list_finding_ids().unwrap().into_iter().collect();
+
+    // A composition that references two real findings becomes a chain.
+    let comp = tp(
+        "composition",
+        "SSRF → 写文件 → RCE",
+        "api/proxy.go",
+        Severity::Critical,
+    );
+    let chain = chain_from_composition(
+        &comp,
+        CompositionKind::Stacking,
+        &[a.id.clone(), b.id.clone(), "ghost".to_string()],
+        &known,
+    )
+    .expect("two real steps = a chain");
+    assert_eq!(chain.steps.len(), 2, "unknown observation ids are dropped");
+    assert_eq!(chain.pattern, fiora_core::ChainPattern::Stacking);
+    assert_eq!(chain.severity, Severity::Critical);
+    assert_eq!(persist_chains(&ledger, &[chain]).unwrap(), 1);
+    let linked = ledger.load_finding(&a.id).unwrap().unwrap();
+    assert!(
+        !linked.chain_ids.is_empty(),
+        "steps are linked back into the chain"
+    );
+
+    // Fewer than two real steps = no chain (a single finding is not a composition).
+    assert!(chain_from_composition(
+        &comp,
+        CompositionKind::Dataflow,
+        std::slice::from_ref(&a.id),
+        &known
+    )
+    .is_none());
 }
 
 #[test]
@@ -378,15 +362,15 @@ fn salvage_keeps_valid_findings_and_logs_the_broken_ones() {
 }
 
 #[test]
-fn transport_classification_and_chain_reach() {
-    use fiora_processor::chain::{transport_compatible, transport_of, Transport};
+fn poc_kind_dispatches_by_sink_family() {
     use fiora_processor::verdict::{poc_kind, PocKind};
 
-    let mk = |category: &str, title: &str, pre: &[&str]| fiora_core::Finding {
+    let mk = |category: &str, title: &str| fiora_core::Finding {
         id: format!("t-{category}-{title}"),
         slug: category.into(),
         title: title.into(),
         severity: fiora_core::Severity::High,
+        severity_source: fiora_core::SeveritySource::Judge,
         category: category.into(),
         file: "a.go".into(),
         line: 1,
@@ -396,7 +380,7 @@ fn transport_classification_and_chain_reach() {
         probe_shape: None,
         description: title.into(),
         impact: None,
-        preconditions: pre.iter().map(|x| x.to_string()).collect(),
+        preconditions: vec![],
         data_flow: None,
         evidence_ref: None,
         repro_pack: None,
@@ -404,31 +388,14 @@ fn transport_classification_and_chain_reach() {
         chain_ids: vec![],
         agent: None,
         verification: None,
+        verification_history: vec![],
+        revalidated_at: None,
+        reach_tier: None,
     };
-
-    // A2 传输层分类
-    let ssrf = mk("ssrf", "图片 URL 抓取", &["默认部署即暴露"]);
-    let zmq = mk(
-        "insecure-deserialization",
-        "ZMQ unpickle",
-        &["回环绑定：TCP 服务"],
-    );
-    let eval = mk("code-injection", "eval 数据集", &["供应链语境：benchmark"]);
-    let file = mk("path-traversal", "任意文件覆写", &["需 multimodal-gen"]);
-
-    assert_eq!(transport_of(&ssrf), Transport::Http);
-    assert_eq!(transport_of(&zmq), Transport::RawTcp);
-    assert_eq!(transport_of(&eval), Transport::Benchmark);
-    assert_eq!(transport_of(&file), Transport::LocalFile);
-
-    // 机制兼容：HTTP SSRF 能打 HTTP/文件面，打不到裸 TCP/供应链面
-    assert!(transport_compatible(&ssrf, &file));
-    assert!(!transport_compatible(&ssrf, &zmq), "HTTP 打不动 ZMTP");
-    assert!(!transport_compatible(&ssrf, &eval));
-    assert!(
-        transport_compatible(&zmq, &ssrf),
-        "本地立足点不受传输层限制"
-    );
+    let zmq = mk("insecure-deserialization", "ZMQ unpickle");
+    let eval = mk("code-injection", "eval 数据集");
+    let ssrf = mk("ssrf", "图片 URL 抓取");
+    let file = mk("path-traversal", "任意文件覆写");
 
     // B1 PoC 形态分派
     assert_eq!(poc_kind(&zmq), PocKind::CodeExec);
@@ -589,6 +556,7 @@ fn composition_inventory_carries_safety_assumptions() {
         slug: "x".into(),
         title: "placements 字段可写".into(),
         severity: Severity::Bug,
+        severity_source: fiora_core::SeveritySource::Judge,
         category: "logic".into(),
         file: "a.go".into(),
         line: 1,
@@ -603,6 +571,9 @@ fn composition_inventory_carries_safety_assumptions() {
         evidence_ref: None,
         repro_pack: None,
         verification: None,
+        verification_history: vec![],
+        revalidated_at: None,
+        reach_tier: None,
         verdict: Some(Verdict {
             conclusion: VerdictConclusion::FalsePositive,
             confidence: Confidence::High,
@@ -727,4 +698,111 @@ print("\n".join(json.dumps(e) for e in events))
         .clone()
         .unwrap_or_default();
     assert!(note.is_empty(), "refusal 日志应清空，实际: {note}");
+}
+
+#[test]
+fn into_core_keeps_a_valid_reach_tier_and_drops_garbage() {
+    use fiora_processor::verdict::{into_core, parse_judge_output};
+    let agent = fiora_core::AgentProvenance {
+        backend: "pi".into(),
+        model: "m".into(),
+        thinking_level: "high".into(),
+        run_id: "r".into(),
+        session_id: None,
+        cost: None,
+    };
+    let mk = |tier: &str| {
+        let text = format!(
+            r#"{{"findings":[{{"slug":"x","category":"ssrf","title":"Webhook 可请求任意地址","severity":"HIGH","file":"a.go","line":1,"sink_symbol":"http.Get","enclosing_fn":"f","description":"用户 URL 直达 http.Get。","impact":"可访问内网。","preconditions":["默认可打"],"reach_tier":"{tier}","evidence":{{"entries":[{{"symbol":"E","file":"r.go","line":1}}],"call_chain":[{{"from":"E","to":"sink","quality":"traced"}}]}},"repro_pack":{{"request":"curl x","expected":"y","actual":"z"}},"verdict":{{"conclusion":"true-positive","confidence":"high","reasoning":"白名单缺失。","rebuttals":{{"parameterized":false,"reachable":true}}}}}}]}}"#
+        );
+        let out = parse_judge_output(&text).unwrap();
+        into_core(&out.findings[0], &agent).reach_tier
+    };
+    assert_eq!(mk("unconditional").as_deref(), Some("unconditional"));
+    assert_eq!(mk("supply-chain").as_deref(), Some("supply-chain"));
+    assert_eq!(mk("nonsense"), None, "非法枚举不落账，消费方回落关键词推断");
+}
+
+#[test]
+fn repair_prompt_names_the_missing_brace_before_repro_pack() {
+    // 冷跑实测（mimo-v2.6-pro）：最常见的错位是 verdict 没闭合就写 repro_pack。
+    // 只给解析器原话（expected ',' or '}'）模型重发还是错的；必须指出具体位置。
+    use fiora_processor::prompts::json_repair_prompt;
+    use fiora_processor::verdict::missing_brace_before_repro;
+    let bad = r#"{"findings":[{"slug":"x","category":"ssrf","title":"t","severity":"HIGH","file":"a.go","line":1,"sink_symbol":"s","enclosing_fn":"f","description":"d","impact":"i","evidence":{"entries":[{"symbol":"E","file":"r.go","line":1}],"call_chain":[{"from":"E","to":"s","quality":"traced"}]},"verdict":{"conclusion":"true-positive","confidence":"high","reasoning":"r","rebuttals":{"reachable":true,"notes":"n"},"repro_pack":{"request":"curl x","expected":"y","actual":"z","status":"inferred"}}],"refusals":[]}"#;
+    assert!(
+        serde_json::from_str::<serde_json::Value>(bad).is_err(),
+        "fixture must be malformed"
+    );
+    let at = missing_brace_before_repro(bad).expect("diagnosis must locate the missing brace");
+    assert!(bad[at..].starts_with("},\"repro_pack\":{"));
+    let prompt = json_repair_prompt("TASK", bad);
+    assert!(prompt.contains("right before `\"repro_pack\"`"), "{prompt}");
+    assert!(prompt.contains(&format!("at character {at}")));
+    // 合法输出不误报
+    assert_eq!(
+        missing_brace_before_repro(r#"{"findings":[],"refusals":[]}"#),
+        None
+    );
+    // 字符串里出现同样文本不算
+    assert_eq!(
+        missing_brace_before_repro(r#"{"notes":"he wrote },\"repro_pack\":{ in a doc"}"#),
+        None
+    );
+}
+
+#[test]
+fn nested_repro_pack_is_diagnosed_and_named_in_the_repair_prompt() {
+    // 冷跑实测：修复轮把 repro_pack 塞进 verdict 内部，JSON 合法但顶层缺字段，再次被拒。
+    use fiora_processor::prompts::contract_repair_prompt;
+    use fiora_processor::verdict::repro_pack_nested_in_verdict;
+    let nested = r#"{"findings":[{"slug":"x","category":"auth-bypass","title":"t","severity":"HIGH","file":"a.js","line":3,"sink_symbol":"s","enclosing_fn":"f","description":"d","impact":"i","evidence":{"entries":[{"symbol":"E","file":"a.js","line":3}],"call_chain":[{"from":"E","to":"s","quality":"traced"}]},"verdict":{"conclusion":"true-positive","confidence":"high","reasoning":"r","rebuttals":{"reachable":true,"notes":"n"},"repro_pack":{"request":"curl x","expected":"y","actual":"z"}}}],"refusals":[]}"#;
+    assert!(
+        serde_json::from_str::<serde_json::Value>(nested).is_ok(),
+        "fixture is valid JSON"
+    );
+    assert!(
+        repro_pack_nested_in_verdict(nested),
+        "must detect the nesting"
+    );
+    let flat = r#"{"findings":[{"slug":"x","repro_pack":{"request":"curl x"},"verdict":{"conclusion":"uncertain","rebuttals":{}}}],"refusals":[]}"#;
+    assert!(
+        !repro_pack_nested_in_verdict(flat),
+        "correct placement is not flagged"
+    );
+    let prompt = contract_repair_prompt(
+        "TASK",
+        "finding 't' claims true-positive without a repro pack (PoC)",
+        nested,
+    );
+    assert!(
+        prompt.contains("nested INSIDE the `verdict` object"),
+        "{prompt}"
+    );
+    let ok_prompt = contract_repair_prompt(
+        "TASK",
+        "finding 't' claims true-positive without impact",
+        flat,
+    );
+    assert!(
+        !ok_prompt.contains("nested INSIDE"),
+        "no placement note when placement is fine"
+    );
+}
+
+#[test]
+fn contract_repair_prompt_forbids_dropping_findings() {
+    // 冷跑实测：修复轮里模型「为了保险再读一次文件」，被 schema 锁住不能发工具调用，
+    // 于是返回空 findings——一条 TP 就这样在修复轮里无声消失。修复轮的职责只有修 JSON。
+    use fiora_processor::prompts::contract_repair_prompt;
+    let p = contract_repair_prompt(
+        "TASK",
+        "finding 'x' claims true-positive without a repro pack",
+        "{}",
+    );
+    assert!(p.contains("Do NOT re-investigate"), "{p}");
+    assert!(
+        p.contains("Returning an empty `findings` array here is a refusal"),
+        "{p}"
+    );
 }

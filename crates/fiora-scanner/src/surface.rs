@@ -80,6 +80,19 @@ fn patterns() -> Vec<Pattern> {
             None,
         ),
         mk(r#"@(?:Path|GET|POST|PUT|DELETE)\b"#, EntryKind::Http, None),
+        // Servlet API：@WebServlet("/x") 声明式路由；HttpServlet 子类的 doGet/doPost 是入口。
+        // 此前只认 Spring/JAX-RS，纯 Servlet 应用入口面为空——判定层拿不到 entry，
+        // 三要素缺一只能判 uncertain（冷跑实测：三个 Java 语料全部因此 0%）。
+        mk(
+            r#"@WebServlet\(\s*(?:value\s*=\s*|name\s*=\s*)?"([^"]+)""#,
+            EntryKind::Http,
+            Some(1),
+        ),
+        mk(
+            r#"(?m)^\s*(?:public|protected)\s+void\s+do(?:Get|Post|Put|Delete|Patch)\("#,
+            EntryKind::Http,
+            None,
+        ),
         // Next.js file-based routing handled separately below.
         // Queue consumers / RPC style markers
         mk(
