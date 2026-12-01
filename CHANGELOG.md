@@ -57,6 +57,45 @@
   （682/1350 条），判定层要自己甄别；
 - 同一 sink 被判成两条不同类别的 TP（3 组），身份锚点含类别所以不合并。
 
+### Fixed（真实仓库试跑暴露的 11 项 + 冷跑 5 回归）
+
+**修 bug**
+- **compose 的规划 / 确认会话挂 schema**（新 `assets/composition-output.schema.json`），
+  修复轮从头套。真实仓库实测 7 条组合假设 5 条因括号错位被拒；
+- **L2 预装配「同模块」收紧**：从「同首段路径」改为「同目录或 ≤2 级父子」，`_test.go`
+  永不计入。此前 `cmd/server/biz/...` 下所有文件都算同模块，682/1350 条证据骨架带
+  无关入口；
+- **判定返回空时留痕**：候选非空但 findings 与 refusals 都空，账本写明
+  「N candidate(s) judged clean」。此前一片空白，违反「不静默丢失」；
+- **`init` 遇只读 rules 目录**：提示设 `FIORA_HOME` 指向可写目录，不再只报
+  `Operation not permitted`。
+
+**效果**
+- **按调用图分批**（`batch_by_call_graph`）：handler 与它调用的实现文件放同一批。
+  按文件名顺序切会让 `get_messages.go` 和 `internal/server/chat/messages.go` 落在不同批，
+  判定层只读到一行转发（真实仓库 H2 IDOR 因此漏判）。调用图来自 L2 索引（内容哈希缓存）；
+- **探索排除测试 / 生成代码**（`gen/`、`*.pb.go`、`hertz_gen`、`kitex_gen`）：真实仓库
+  689 个未覆盖文件大半是这些，96 个探索会话大半花在不可能有业务逻辑的文件上；
+- **噪音规则降级**（`noisy_rules`）：历史 FP 率 >80% 且样本 ≥5 的规则，候选在 triage
+  直接排 P2（便宜模型批次）。跨 run 累积，第二次起生效；
+- **uncertain 不论严重度都复核**：uncertain 的含义是「证据不够」，复核正是补证据的那一步。
+  此前只复核 HIGH+，MEDIUM uncertain 无人问津。
+
+**报告**
+- 同一 `(file, sink)` 被判成不同类别的 TP，只出一张卡，其余折叠进「同类判定」；
+- 发现卡片的 mermaid 流程图改为纯文本链路，mermaid 只在有攻击链时内嵌。
+  真实仓库报告从 3.6MB 降到约 300KB；
+- `--dry-run` 的探索余量与复核数跟 `--explore` 参数和实际复核范围一致。
+
+**冷跑 5 回归（mimo-v2.6-pro）**：32/36 · precision 94%。3 个 0% 各暴露一个修复轮问题，
+均已修并单独复跑通过：
+- `ssti-py-jinja`：`repro_pack` 嵌在 `verdict` 里，修复轮原样重发。现在 `parse_judge_output`
+  直接把它提回顶层（位置错不是内容错，只认这一个已观测形状）；
+- `tenant-spoof-go`：JSON 修复轮被模型当成「重新调查」，返回 refusal 说「需先读文件」。
+  JSON 修复提示现在和契约修复一样明确：不调工具、不重读、不丢发现；
+- `py-api`：修复轮「修过头」，把 violation 没点名的 `enclosing_fn` 也清空了。现在只在修复
+  结果确实更好（拒答更少）时采用，否则保留原输出走逐条抢救。
+
 ## [0.3.0] — 2026-11-30
 
 ### Added（判定输出的结构化约束）

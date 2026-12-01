@@ -199,6 +199,14 @@ The chain claims that individually-benign observations compose into impact.
     )
 }
 
+/// 组合规划会话的输出 schema（structured output）。与 `compose_prompt` 的输出形状同源。
+pub fn composition_schema() -> serde_json::Value {
+    serde_json::from_str(COMPOSITION_SCHEMA_JSON)
+        .expect("embedded composition schema is valid JSON")
+}
+
+const COMPOSITION_SCHEMA_JSON: &str = include_str!("../assets/composition-output.schema.json");
+
 /// 解析组合会话输出。
 pub fn parse_compositions(text: &str) -> Result<Vec<serde_json::Value>, serde_json::Error> {
     let v: serde_json::Value = serde_json::from_str(crate::verdict::extract_json(text))?;

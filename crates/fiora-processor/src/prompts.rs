@@ -59,7 +59,11 @@ pub fn json_repair_prompt(original_task: &str, bad: &str) -> String {
     });
     format!(
         "{original_task}\n\n---\nYour previous reply was not usable. {parser_says}\n\
-         Re-emit the SAME findings with the same conclusions. Brace discipline: `verdict` and \
+         This is a FORMAT repair, not a re-investigation: do NOT call tools, do NOT re-read \
+         files, do NOT drop or downgrade findings — the code was already read and the analysis \
+         stands. Your only job is to re-emit the SAME findings with the SAME conclusions as \
+         valid JSON. Returning an empty `findings` array or a refusal here is a failure, not a \
+         fix. Brace discipline: `verdict` and \
          `repro_pack` are siblings inside each finding — after `\"notes\":\"...\"}}` (closes \
          rebuttals + verdict) write `,\"repro_pack\":{{`; before the next finding close both \
          `repro_pack` and the finding (`\"status\":\"inferred\"}}`). Count braces before replying.\n\

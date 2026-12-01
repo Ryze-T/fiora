@@ -135,13 +135,24 @@ fn dry_run_estimate(
                 + sweep.min(super::explore::AUTO_SWEEP_CAP).div_ceil(2).max(1)
         }
     };
-    let leftover = uncovered.saturating_sub(
-        sweep.min(super::explore::AUTO_SWEEP_CAP) * super::explore::MODULES_PER_SESSION,
-    );
+    // 余量只在 auto 预算下才有意义：显式 --explore N 时用户已经自己定了规模
+    let leftover = match explore_budget {
+        None => uncovered.saturating_sub(
+            sweep.min(super::explore::AUTO_SWEEP_CAP) * super::explore::MODULES_PER_SESSION,
+        ),
+        Some(n) => uncovered.saturating_sub(n * super::explore::MODULES_PER_SESSION),
+    };
     let findings = crate::support::findings(&ledger)?;
+    // 复核范围与 process_pending 同口径：TP 看 HIGH+，uncertain 不论严重度
     let need_revalidate = findings
         .iter()
-        .filter(|f| f.revalidated_at.is_none() && f.severity.rank() >= 4)
+        .filter(|f| f.revalidated_at.is_none())
+        .filter(|f| {
+            matches!(
+                f.verdict.as_ref().map(|v| v.conclusion),
+                Some(fiora_core::VerdictConclusion::Uncertain)
+            ) || f.severity.rank() >= 4
+        })
         .count();
     let compose = if findings.len() >= 3 { 1 } else { 0 };
 

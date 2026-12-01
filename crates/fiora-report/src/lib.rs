@@ -233,12 +233,45 @@ fn is_fp(f: &Finding) -> bool {
 
 /// 分区：RCE 区（真 RCE 且非 FP）/ 其余区（含 FP 轻卡片）；均按严重度降序。
 pub fn partition_findings(d: &ReportData) -> (Vec<&Finding>, Vec<&Finding>, Vec<&Finding>) {
-    let mut ordered: Vec<&Finding> = d.findings.iter().filter(|f| !is_fp(f)).collect();
+    let mut ordered: Vec<&Finding> = d
+        .findings
+        .iter()
+        .filter(|f| !is_fp(f) && !is_shadowed_duplicate(f, &d.findings))
+        .collect();
     ordered.sort_by_key(|f| std::cmp::Reverse(f.severity.rank()));
     let (rce, other): (Vec<&Finding>, Vec<&Finding>) = ordered.iter().partition(|f| is_rce(f));
     let mut fps: Vec<&Finding> = d.findings.iter().filter(|f| is_fp(f)).collect();
     fps.sort_by_key(|f| std::cmp::Reverse(f.severity.rank()));
     (rce, other, fps)
+}
+
+/// 同一 sink 被判成两条不同类别的 TP（finding 身份含类别，账本不合并）：
+/// 报告里只保留严重度最高的那条做卡片，其余折叠进它的「同类判定」。
+/// 真实仓库实测：`user_auth.go:134` 的同一个 GetHeader 被判成 missing-authorization
+/// 和 idor 两条 CRITICAL，报告出现两张讲同一件事的卡。
+pub fn duplicate_group<'a>(f: &Finding, all: &'a [Finding]) -> Vec<&'a Finding> {
+    let mut group: Vec<&Finding> = all
+        .iter()
+        .filter(|o| {
+            o.id != f.id
+                && o.file == f.file
+                && o.sink_symbol == f.sink_symbol
+                && !is_fp(o)
+                && o.verdict.as_ref().map(|v| v.conclusion)
+                    == f.verdict.as_ref().map(|v| v.conclusion)
+        })
+        .collect();
+    group.sort_by_key(|o| std::cmp::Reverse(o.severity.rank()));
+    group
+}
+
+fn is_shadowed_duplicate(f: &Finding, all: &[Finding]) -> bool {
+    // 只折叠 TP/uncertain 之间的重复；被折叠的是组里严重度较低（或同级但 id 更大）的那条
+    let group = duplicate_group(f, all);
+    group.iter().any(|o| {
+        o.severity.rank() > f.severity.rank()
+            || (o.severity.rank() == f.severity.rank() && o.id < f.id)
+    })
 }
 
 /// 独立攻击链卡（模板语义：真链用 mermaid 表达，不罗列两两组合；最多 5 条）。
@@ -293,7 +326,7 @@ pub fn render_html(d: &ReportData) -> String {
         }
         m
     };
-    let mut rce_html = track_cards(&rce, 0, &ev_map, "rce");
+    let mut rce_html = track_cards(&rce, &d.findings, 0, &ev_map, "rce");
     if rce.is_empty() {
         rce_html.push_str(
             "<div class=\"card\"><p>本次审计未发现可独立构成代码执行、或作为 RCE 链关键一跳的发现。\
@@ -301,7 +334,7 @@ pub fn render_html(d: &ReportData) -> String {
         );
     }
     // 其余区 = 真阳性卡 + 负向结论的轻卡片（问题/判定 两栏），编号连续
-    let mut other_html = track_cards(&other, rce.len(), &ev_map, "other");
+    let mut other_html = track_cards(&other, &d.findings, rce.len(), &ev_map, "other");
     let fp_base = rce.len() + other.len();
     for (i, f) in fps.iter().enumerate() {
         other_html.push_str(&fp_card(fp_base + i + 1, f));
@@ -555,7 +588,13 @@ fn key_findings(ordered: &[&Finding]) -> String {
         .collect()
 }
 
-fn finding_card(n: usize, f: &Finding, ev_map: &HashMap<String, &Evidence>, track: &str) -> String {
+fn finding_card(
+    n: usize,
+    f: &Finding,
+    all: &[Finding],
+    ev_map: &HashMap<String, &Evidence>,
+    track: &str,
+) -> String {
     let v = f.verdict.as_ref();
     let (verdict_label, verdict_cls) = match v.map(|v| v.conclusion) {
         Some(VerdictConclusion::TruePositive) => ("TRUE-POSITIVE", "ok"),
@@ -567,13 +606,8 @@ fn finding_card(n: usize, f: &Finding, ev_map: &HashMap<String, &Evidence>, trac
     let problem = bullet_block("问题", &f.description, "");
     let impact = bullet_block("影响", f.impact.as_deref().unwrap_or(""), "impact");
 
-    // mermaid 流程图（入口→跳→汇点）
-    let mermaid = mermaid_flow(f, ev_map);
-    let flow = if mermaid.is_empty() {
-        String::new()
-    } else {
-        mermaid_block(&mermaid)
-    };
+    // 链路一行（纯文本；mermaid 只留给攻击链卡）
+    let flow = flow_line(f, ev_map);
 
     // 证据表（含触发条件 = preconditions，A1 两轴定级的可达性轴）
     let ev = evidence_table(f, ev_map);
@@ -582,9 +616,31 @@ fn finding_card(n: usize, f: &Finding, ev_map: &HashMap<String, &Evidence>, trac
     let verdict_text = v.map(|v| esc(&v.reasoning)).unwrap_or_default();
     let verdict =
         format!("<div class=\"verdict\"><b>判定：{verdict_label}</b>&nbsp;— {verdict_text}</div>");
+    // 同 sink 的其他类别判定（折叠进本卡，不单独出卡）
+    let dupes = duplicate_group(f, all);
+    let dupes_html = if dupes.is_empty() {
+        String::new()
+    } else {
+        let lis = dupes
+            .iter()
+            .map(|o| {
+                format!(
+                    "<li><span class=\"chip ghost\">{}</span> {} &nbsp;·&nbsp; {}</li>",
+                    esc(&o.category),
+                    esc(&o.title),
+                    esc(o
+                        .verdict
+                        .as_ref()
+                        .map(|v| v.reasoning.lines().next().unwrap_or(""))
+                        .unwrap_or_default(),)
+                )
+            })
+            .collect::<String>();
+        format!("<div class=\"f-block full\"><div class=\"lbl\">同类判定（同 sink，其他类别）</div><ul>{lis}</ul></div>")
+    };
 
     let body = format!(
-        "    <div class=\"f-grid\">{problem}{impact}</div>\n    {flow}\n    {ev}\n    {verdict}\n    \
+        "    <div class=\"f-grid\">{problem}{impact}</div>\n    {flow}\n    {ev}\n    {verdict}\n    {dupes_html}\n    \
          <div class=\"jump-row\"><a class=\"jump-link jump-ref\" href=\"#poc-{fid}\">复现与 PoC ↓</a></div>",
         fid = esc(&f.id),
     );
@@ -796,58 +852,38 @@ fn method_section(d: &ReportData) -> String {
 
 // ---------- mermaid 流程图（入口→跳→汇点） ----------
 
-fn mermaid_flow(f: &Finding, ev_map: &HashMap<String, &Evidence>) -> String {
-    let mut steps: Vec<(String, &'static str)> = Vec::new();
+/// 发现卡片的链路表达：**纯文本一行**（entry → hop → sink，逐跳 file:line）。
+///
+/// 此前每张卡都画 mermaid 流程图，于是无链报告也要内嵌 3.3MB 的渲染器
+/// （真实仓库实测：报告 3.6MB，其中 3.3MB 是 mermaid）。mermaid 只留给攻击链卡。
+fn flow_line(f: &Finding, ev_map: &HashMap<String, &Evidence>) -> String {
+    let mut steps: Vec<String> = Vec::new();
     if let Some(ev) = f.evidence_ref.as_ref().and_then(|id| ev_map.get(id)) {
-        for ent in &ev.entries {
-            steps.push((
-                format!("{}\n{}:{}", ent.symbol, ent.file, ent.line),
-                "entry",
+        for ent in ev.entries.iter().take(3) {
+            steps.push(format!("{} ({}:{})", ent.symbol, ent.file, ent.line));
+        }
+        for hop in ev.call_chain.iter().take(6) {
+            steps.push(format!(
+                "{} → {} [{}]",
+                hop.from,
+                hop.to,
+                hop.quality.quality_label()
             ));
         }
-        for hop in &ev.call_chain {
-            steps.push((format!("{} → {}", hop.from, hop.to), "hop"));
-        }
-        steps.push((
-            format!("{}\n{}:{}", ev.sink.symbol, ev.sink.file, ev.sink.line),
-            "sink",
+        steps.push(format!(
+            "{} ({}:{})",
+            ev.sink.symbol, ev.sink.file, ev.sink.line
         ));
     } else if let Some(df) = &f.data_flow {
-        for (i, seg) in df.split("->").enumerate() {
-            let cls = if i == 0 { "entry" } else { "hop" };
-            steps.push((seg.trim().to_string(), cls));
-        }
-        if let Some(last) = steps.last_mut() {
-            last.1 = "sink";
-        }
+        steps.push(df.clone());
     }
     if steps.len() < 2 {
         return String::new();
     }
-    // 去重相邻同名节点
-    let mut nodes: Vec<(String, &'static str)> = Vec::new();
-    for st in steps {
-        if nodes.last().map(|(l, _)| l.as_str()) != Some(st.0.as_str()) {
-            nodes.push(st);
-        }
-    }
-    let mut m = String::from("flowchart LR\n");
-    let ids: Vec<String> = (0..nodes.len()).map(|i| format!("N{i}")).collect();
-    for (i, id) in ids.iter().enumerate() {
-        m.push_str(&mermaid_node(id, &nodes[i].0));
-    }
-    for pair in ids.windows(2) {
-        m.push_str(&mermaid_edge(&pair[0], &pair[1]));
-    }
-    for (i, (_, cls)) in nodes.iter().enumerate() {
-        m.push_str(&format!("  class N{i} {cls};\n"));
-    }
-    m.push_str(
-        "  classDef entry fill:#10202a,stroke:#5b9cf0,color:#eef1f6,stroke-width:1.2px;\n  \
-         classDef hop fill:#1b222d,stroke:#2a3243,color:#c3cbda,stroke-width:1px;\n  \
-         classDef sink fill:#2a1518,stroke:#ef5b5b,color:#eef1f6,stroke-width:1.4px;",
-    );
-    m
+    format!(
+        "<div class=\"f-block full\"><div class=\"lbl\">链路</div><div class=\"mono\" style=\"font-size:12px;line-height:1.7;\">{}</div></div>",
+        esc(&steps.join(" ⇢ "))
+    )
 }
 
 // ---------- helpers ----------
@@ -855,6 +891,7 @@ fn mermaid_flow(f: &Finding, ev_map: &HashMap<String, &Evidence>) -> String {
 /// 一个轨道内的卡片，编号接着 `offset` 往下走——报告里的 #N 必须全局连续。
 fn track_cards(
     findings: &[&Finding],
+    all: &[Finding],
     offset: usize,
     ev_map: &HashMap<String, &Evidence>,
     track: &str,
@@ -862,7 +899,7 @@ fn track_cards(
     findings
         .iter()
         .enumerate()
-        .map(|(i, f)| finding_card(offset + i + 1, f, ev_map, track))
+        .map(|(i, f)| finding_card(offset + i + 1, f, all, ev_map, track))
         .collect()
 }
 

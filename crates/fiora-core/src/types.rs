@@ -99,6 +99,17 @@ pub enum HopQuality {
     Unresolved,
 }
 
+impl HopQuality {
+    pub fn quality_label(&self) -> &'static str {
+        match self {
+            HopQuality::Compiler => "compiler",
+            HopQuality::Traced => "traced",
+            HopQuality::Llm => "llm",
+            HopQuality::Unresolved => "unresolved",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallHop {

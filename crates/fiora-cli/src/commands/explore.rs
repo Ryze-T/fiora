@@ -53,10 +53,15 @@ pub(crate) fn cmd_explore(
     .map_err(|e| e.to_string())?;
     let covered = covered_files(&root)?;
     let covered_list: Vec<String> = covered.iter().cloned().collect();
+    // 探索只看「规则零候选」的文件：规则已经出过候选的文件走判定通道，探索再去读一遍
+    // 是重复花钱。测试文件、生成代码（`gen/`、`*.pb.go`、hertz_gen）也不是探索对象——
+    // 真实仓库实测 689 个未覆盖文件里一大半是 gen/ 与 *_test.go，96 个会话大半花在
+    // 不可能有业务逻辑的文件上。
     let uncovered: Vec<String> = source_files
         .iter()
         .map(|(rel, _)| rel.clone())
         .filter(|rel| !covered.contains(rel))
+        .filter(|rel| is_exploration_target(rel))
         .collect();
     let hunt_memo = crate::support::hunt_memo(&root.join(".fiora"));
     let user_budget = budget;
@@ -401,6 +406,24 @@ pub(crate) fn cmd_explore(
 }
 
 /// 深挖提示词：沿线索追数据流 2-3 跳、查组合变体（0day 常在单点安全的组合里）。
+/// 探索通道的排除规则：测试、生成代码、vendor。规则通道仍扫它们（规则便宜），
+/// 但语义探索的预算不该花在这里。
+fn is_exploration_target(rel: &str) -> bool {
+    let r = rel;
+    let name = r.rsplit('/').next().unwrap_or(r);
+    let excluded = name.ends_with("_test.go")
+        || name.ends_with(".pb.go")
+        || name.ends_with("_gen.go")
+        || name.ends_with(".generated.go")
+        || r.starts_with("gen/")
+        || r.starts_with("vendor/")
+        || r.starts_with("node_modules/")
+        || r.starts_with("dist/")
+        || r.contains("/hertz_gen/")
+        || r.contains("/kitex_gen/");
+    !excluded
+}
+
 fn deepdive_prompt(lead: &fiora_processor::SemanticFinding, journal: &str) -> String {
     format!(
         "You are an elite vulnerability hunter doing a DEEP PROBE of one lead.\n\n         Lead: {{\"file\": \"{}\", \"line\": {}, \"slug\": \"{}\"}}\n         Note: {}\nSnippet: {}\n\n         Hunt journal so far:\n{}\n---\n         Protocol: follow the data 2-3 hops (callers and callees) before concluding.\n         - When the lead looks safe, ask 'who calls it, and with what?'\n         - Check the COMPOSED variant: A safe + B safe can chain into impact.\n         - Report ONLY what survives deep scrutiny (entry -> flow -> impact).\n         - READ-ONLY; cite file:line; reasoning is the product.\n\n         Output STRICT JSON only: {{\"findings\":[...],\"coverage\":[...]}}          (same schema as the hunting protocol; empty findings is a valid outcome).",
@@ -453,5 +476,24 @@ mod tests {
         // 余量口径：封顶后本轮不扫的文件数
         let cap = AUTO_SWEEP_CAP * MODULES_PER_SESSION;
         assert_eq!(10000usize.saturating_sub(cap), 10000 - cap);
+    }
+}
+
+#[cfg(test)]
+mod exploration_target_tests {
+    use super::is_exploration_target;
+
+    #[test]
+    fn generated_and_test_files_are_not_explored() {
+        assert!(!is_exploration_target("internal/x/svc_test.go"));
+        assert!(!is_exploration_target("gen/hertz_gen/server/server.go"));
+        assert!(!is_exploration_target("idl/x.pb.go"));
+        assert!(!is_exploration_target(
+            "cmd/server/biz/router/security/agentic_soc/server/server.go"
+                .replace("router", "hertz_gen")
+                .as_str()
+        ));
+        assert!(is_exploration_target("internal/server/chat/messages.go"));
+        assert!(is_exploration_target("cmd/server/biz/mw/user_auth.go"));
     }
 }

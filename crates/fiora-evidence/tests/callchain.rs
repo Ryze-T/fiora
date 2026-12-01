@@ -539,3 +539,32 @@ fn per_file_cache_skips_reparsing_unchanged_files() {
     assert_eq!(third.cache_misses, 1);
     assert_eq!(third.function_names().len(), 3);
 }
+
+#[test]
+fn callee_files_maps_handler_to_implementation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("handler")).unwrap();
+    std::fs::create_dir_all(root.join("internal")).unwrap();
+    std::fs::write(
+        root.join("handler/get.go"),
+        "package handler\n\nfunc Get(id string) string { return impl.Load(id) }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("internal/impl.go"),
+        "package impl\n\nfunc Load(id string) string { return id }\n",
+    )
+    .unwrap();
+    let idx = fiora_evidence::callchain::CallIndex::index_repo(root);
+    let files = idx.callee_files("handler/get.go");
+    assert_eq!(
+        files,
+        vec!["internal/impl.go".to_string()],
+        "handler's implementation file is a callee"
+    );
+    assert!(
+        idx.callee_files("internal/impl.go").is_empty(),
+        "leaf has no callees"
+    );
+}

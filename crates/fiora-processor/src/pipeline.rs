@@ -155,7 +155,7 @@ pub fn process_pending(
     }
 
     // Triage orders the queue (cheap; nothing is discarded).
-    let priorities = run_triage(runner, root, &work, cfg)?;
+    let priorities = run_triage(runner, root, ledger, &work, cfg)?;
     work.sort_by_key(|(rel, cands)| {
         let best = cands
             .iter()
@@ -174,8 +174,13 @@ pub fn process_pending(
     // Judge stage: worker pool over batch queue. workers=1 is the sequential
     // path (same code, no forks). Each batch is one pi session; each worker
     // claims its files through the lease so crashes cannot double-process.
+    //
+    // 按调用关系分批：handler 薄封装与它调用的实现文件放同一批。按文件名顺序切会让
+    // `cmd/.../get_messages.go` 和 `internal/server/chat/messages.go` 落在不同批，
+    // 判定层只读到 handler 的一行转发，看不到实现里的归属校验缺失
+    // （真实仓库实测：H2 IDOR 因此被漏判，模型自己在拒答里写「建议补读实现」）。
     let batches: Vec<Vec<(String, Vec<fiora_core::Candidate>)>> =
-        work.chunks(cfg.batch_files).map(|c| c.to_vec()).collect();
+        batch_by_call_graph(work, cfg.batch_files, root);
     let total_batches = batches.len();
     let queue = std::sync::Arc::new(std::sync::Mutex::new(batches.into_iter()));
     let cost = std::sync::Arc::new(std::sync::Mutex::new(Cost::zero()));
@@ -319,7 +324,7 @@ pub fn process_pending(
     {
         let c = cost.lock().unwrap();
         if let Some(cap) = cfg.max_cost_usd {
-            budget_hit = c.usd >= cap && summary.batches < work.chunks(cfg.batch_files).count();
+            budget_hit = c.usd >= cap && summary.batches < total_batches;
         }
         summary.cost = c.clone();
     }
@@ -430,16 +435,17 @@ fn revalidate_all(
         let Some(f) = ledger.load_finding(&fid).map_err(PipelineError::Io)? else {
             continue;
         };
-        let needs = matches!(
-            f.verdict.as_ref().map(|v| v.conclusion),
-            Some(
-                fiora_core::VerdictConclusion::TruePositive
-                    | fiora_core::VerdictConclusion::Uncertain
-            )
-        ) && matches!(
-            f.severity,
-            fiora_core::Severity::Critical | fiora_core::Severity::High
-        );
+        // TP 只复核 HIGH+（成本闸）；uncertain **不论严重度**都复核——
+        // uncertain 的含义是「证据不够」，复核正是补证据的那一步。真实仓库实测：
+        // H2 IDOR 被判成 MEDIUM uncertain 后没人复核，就这样漏掉。
+        let needs = match f.verdict.as_ref().map(|v| v.conclusion) {
+            Some(fiora_core::VerdictConclusion::Uncertain) => true,
+            Some(fiora_core::VerdictConclusion::TruePositive) => matches!(
+                f.severity,
+                fiora_core::Severity::Critical | fiora_core::Severity::High
+            ),
+            _ => false,
+        };
         if !needs {
             continue;
         }
@@ -530,6 +536,7 @@ fn parse_revalidation(text: &str) -> Option<Verdict> {
 fn run_triage(
     runner: &PiRunner,
     root: &Path,
+    ledger: &Ledger,
     work: &[(String, Vec<fiora_core::Candidate>)],
     cfg: &ProcessConfig,
 ) -> Result<HashMap<String, String>, PipelineError> {
@@ -577,7 +584,63 @@ fn run_triage(
             }
         }
     }
+    // 噪音规则降级：历史 FP 率 > 80% 的规则，候选一律 P2（便宜模型批次）
+    let noisy = noisy_rules(ledger, 5);
+    if !noisy.is_empty() {
+        for (rel, cands) in work {
+            let _ = rel;
+            for c in cands {
+                if noisy.contains_key(&c.slug) {
+                    map.insert(c.id.clone(), "P2".to_string());
+                }
+            }
+        }
+        eprintln!(
+            "triage: {} 条噪音规则（历史 FP 率 >80%）的候选降为 P2",
+            noisy.len()
+        );
+    }
     Ok(map)
+}
+
+/// 按调用关系分批：先按优先级顺序（调用方已排好），把每个文件和它的被调文件
+/// （若也在待判队列里）尽量塞进同一批，直到达到 `batch_files`。调用图来自 L2 索引
+/// （内容哈希缓存，增量复跑不重算）。索引不可用时退化为顺序切分。
+pub fn batch_by_call_graph(
+    work: Vec<(String, Vec<fiora_core::Candidate>)>,
+    batch_files: usize,
+    root: &Path,
+) -> Vec<Vec<(String, Vec<fiora_core::Candidate>)>> {
+    // `work` 已按 triage 优先级排好：种子顺序沿用，高优先级文件先出批
+    let order: Vec<String> = work.iter().map(|(rel, _)| rel.clone()).collect();
+    let mut by_file: HashMap<String, Vec<fiora_core::Candidate>> = work.into_iter().collect();
+    let index = fiora_evidence::callchain::CallIndex::index_repo(root);
+    let mut batches: Vec<Vec<(String, Vec<fiora_core::Candidate>)>> = Vec::new();
+    let mut taken: std::collections::HashSet<String> = Default::default();
+    let cap = batch_files.max(1);
+    while let Some(seed) = order.iter().find(|f| !taken.contains(*f)).cloned() {
+        let mut batch: Vec<(String, Vec<fiora_core::Candidate>)> = Vec::new();
+        let mut queue: Vec<String> = vec![seed.clone()];
+        while let Some(f) = queue.pop() {
+            if taken.contains(&f) || batch.len() >= cap {
+                continue;
+            }
+            taken.insert(f.clone());
+            if let Some(c) = by_file.remove(&f) {
+                batch.push((f.clone(), c));
+            }
+            // 被调文件优先入队（同批），再是调用方文件（反向也相关）
+            for callee in index.callee_files(&f) {
+                if by_file.contains_key(&callee) && !taken.contains(&callee) {
+                    queue.push(callee);
+                }
+            }
+        }
+        if !batch.is_empty() {
+            batches.push(batch);
+        }
+    }
+    batches
 }
 
 fn heuristic_priority(c: &fiora_core::Candidate) -> String {
@@ -589,6 +652,32 @@ fn heuristic_priority(c: &fiora_core::Candidate) -> String {
     } else {
         "P2".to_string()
     }
+}
+
+/// 规则噪音统计：按规则 id（候选 slug）统计历史判定的 FP 率。
+/// 真实仓库实测：`floor-headerinjection-go` / `floor-pathtraversal-*` 在 Go 上
+/// 几乎全是误报（常量 Accept 头、本地日志），372 FP 对 48 TP。FP 率 > 80% 且样本 ≥ 5
+/// 的规则标为噪音：triage 时它的候选直接排到 P2（便宜模型批次），不再抢 P0/P1。
+pub fn noisy_rules(ledger: &Ledger, min_samples: usize) -> std::collections::HashMap<String, f64> {
+    let mut stats: HashMap<String, (usize, usize)> = HashMap::new(); // (fp, total)
+    if let Ok(ids) = ledger.list_finding_ids() {
+        for id in ids {
+            let Ok(Some(f)) = ledger.load_finding(&id) else {
+                continue;
+            };
+            let Some(v) = &f.verdict else { continue };
+            let e = stats.entry(f.slug.clone()).or_insert((0, 0));
+            e.1 += 1;
+            if v.conclusion == fiora_core::VerdictConclusion::FalsePositive {
+                e.0 += 1;
+            }
+        }
+    }
+    stats
+        .into_iter()
+        .filter(|(_, (fp, total))| *total >= min_samples && (*fp as f64 / *total as f64) > 0.8)
+        .map(|(k, (fp, total))| (k, fp as f64 / total as f64))
+        .collect()
 }
 
 fn extract_json_array(text: &str) -> &str {
@@ -781,8 +870,17 @@ fn judge_batch(
             };
             let fixed = runner.run(root, &repair)?;
             part.cost.merge(&fixed.cost);
-            parse_judge_output(&fixed.text)
-                .unwrap_or_else(|_| crate::verdict::salvage_findings(&fixed.text))
+            let repaired = parse_judge_output(&fixed.text)
+                .unwrap_or_else(|_| crate::verdict::salvage_findings(&fixed.text));
+            // 修复轮可能「修过头」：冷跑实测模型把 violation 没点名的 enclosing_fn 也清空了，
+            // 修出来的比原来更差。只在修复结果确实更好（拒答更少）时采用，否则保留原输出
+            // 走逐条抢救——原输出里合法的条目还能救回来。
+            let original = crate::verdict::salvage_findings(&outcome.text);
+            if repaired.refusals.len() < original.refusals.len() {
+                repaired
+            } else {
+                original
+            }
         }
     };
 
@@ -836,7 +934,17 @@ fn judge_batch(
                         run_id: run_id.to_string(),
                         agent: agent.clone(),
                         at: fiora_core::util::now_iso(),
-                        summary: format!("{} finding(s) this pass", ids.len()),
+                        // 候选非空但本批既无发现也无拒答 = 模型判「无问题」。
+                        // 此前这种情况账本里 refused=False、findingIds=[]，什么都没留——
+                        // 违反「不静默丢失」（真实仓库实测：rag_siem.go 的候选无声消失）。
+                        summary: if ids.is_empty() && output.refusals.is_empty() {
+                            format!(
+                                "{} candidate(s) judged clean (no finding, no refusal)",
+                                _cands.len()
+                            )
+                        } else {
+                            format!("{} finding(s) this pass", ids.len())
+                        },
                         finding_ids: ids.clone(),
                         refused: Some(!output.refusals.is_empty()),
                         refusal_note: if output.refusals.is_empty() {

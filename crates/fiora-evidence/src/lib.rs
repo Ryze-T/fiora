@@ -183,13 +183,44 @@ pub fn mark_dead_code(e: &mut Evidence) {
 
 // ---------- internals ----------
 
-fn top_dir(p: &str) -> &str {
-    p.split('/').next().unwrap_or("")
-}
-
+/// 「同模块」= 同目录或父子目录（最多向上 2 级）。
+///
+/// 此前只比第一个路径段：`cmd/server/biz/...` 下所有文件都算同模块，于是
+/// `operate.go`、`auto_fix_info_test.go` 的入口被塞进 `submit_action.go` 的证据骨架
+/// （真实仓库实测 682/1350 条证据带这种噪音，判定层要自己甄别）。
+/// 测试文件永远不算入口来源。
 fn same_module(a: &str, b: &str) -> bool {
-    let (ta, tb) = (top_dir(a), top_dir(b));
-    !ta.is_empty() && ta == tb
+    if a.ends_with("_test.go") || b.ends_with("_test.go") {
+        return false;
+    }
+    let pa: Vec<&str> = a
+        .rsplit_once('/')
+        .map(|(d, _)| d)
+        .unwrap_or("")
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let pb: Vec<&str> = b
+        .rsplit_once('/')
+        .map(|(d, _)| d)
+        .unwrap_or("")
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if pa.is_empty() || pb.is_empty() {
+        return false;
+    }
+    // 同目录
+    if pa == pb {
+        return true;
+    }
+    // 父子：短的是长的祖先，且相差不超过 2 级
+    let (short, long) = if pa.len() <= pb.len() {
+        (&pa, &pb)
+    } else {
+        (&pb, &pa)
+    };
+    long.len() - short.len() <= 2 && long.iter().zip(short.iter()).all(|(x, y)| x == y)
 }
 
 /// Tolerant extraction of source anchors from an OpenGrep dataflow fragment

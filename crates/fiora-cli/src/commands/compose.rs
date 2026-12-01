@@ -56,7 +56,8 @@ pub(crate) fn cmd_compose(
         system_prompt: None,
         timeout: None,
         tools: None,
-        json_schema: None,
+        // 解码期保证合法 JSON（真实仓库实测：7 条组合假设 5 条因括号错位被拒）
+        json_schema: Some(fiora_processor::composition_schema()),
         force_schema_from_start: false,
     };
     let outcome = runner.run(&root, &req).map_err(|e| e.to_string())?;
@@ -65,6 +66,7 @@ pub(crate) fn cmd_compose(
     if comps.is_empty() {
         let repair = PiRequest {
             prompt: json_repair_prompt(&req.prompt, &outcome.text),
+            force_schema_from_start: true,
             ..req.clone()
         };
         if let Ok(fixed) = runner.run(&root, &repair) {
@@ -101,7 +103,8 @@ pub(crate) fn cmd_compose(
             system_prompt: None,
             timeout: None,
             tools: None,
-            json_schema: None,
+            // 确认会话输出判定契约形状：复用 judge schema
+            json_schema: Some(fiora_processor::verdict::judge_output_schema()),
             force_schema_from_start: false,
         };
         let vout = runner.run(&root, &vreq).map_err(|e| e.to_string())?;

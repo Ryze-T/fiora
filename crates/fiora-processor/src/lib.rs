@@ -19,12 +19,13 @@ pub use bootstrap::{patch_models_json, protocol_for, provider_env_for, spawn_env
 pub use chain::{chain_from_composition, persist_chains, CompositionKind};
 pub use compose::{
     build_inventory, compose_prompt, compose_prompt_with, compose_verify_prompt,
-    parse_compositions, Observation,
+    composition_schema, parse_compositions, Observation,
 };
 pub mod profiling;
 pub use pi::{parse_event_stream, PiError, PiOutcome, PiRequest, PiRunner, ThinkingLevel};
 pub use pipeline::{
-    load_info_md, process_pending, PipelineError, ProcessConfig, ProcessSummary, RunContext,
+    batch_by_call_graph, load_info_md, noisy_rules, process_pending, PipelineError, ProcessConfig,
+    ProcessSummary, RunContext,
 };
 pub use profiling::{parse_proj_profile, render_hunt_memo, run_proj_profile, ProjProfile};
 pub use prompts::{json_repair_prompt, load_or_default, SEMANTIC_EXPLORE_BUILTIN};

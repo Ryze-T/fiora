@@ -181,3 +181,61 @@ fn llm_or_unmarked_hops_do_not_upgrade_the_grade() {
         "显式 traced 才升级"
     );
 }
+
+#[test]
+fn pre_assemble_does_not_pull_unrelated_or_test_entries() {
+    // 真实仓库实测：`cmd/server/biz/...` 下所有文件被当成同模块，_test.go 与无关 handler
+    // 的入口被塞进证据骨架。现在同模块 = 同目录或 ≤2 级父子，测试文件永不计入。
+    use fiora_scanner::{EntryKind, SurfaceEntry};
+    let surface = vec![
+        SurfaceEntry {
+            file: "cmd/server/biz/handler/chat/x.go".into(),
+            line: 3,
+            symbol: "h1".into(),
+            kind: EntryKind::Http,
+            route: Some("/a".into()),
+        },
+        SurfaceEntry {
+            file: "cmd/server/biz/handler/chat/x_test.go".into(),
+            line: 9,
+            symbol: "test".into(),
+            kind: EntryKind::Http,
+            route: None,
+        },
+        SurfaceEntry {
+            file: "cmd/server/biz/mw/user_auth.go".into(),
+            line: 7,
+            symbol: "mw".into(),
+            kind: EntryKind::Http,
+            route: None,
+        },
+        SurfaceEntry {
+            file: "cmd/server/biz/handler/chat/sub/y.go".into(),
+            line: 5,
+            symbol: "child".into(),
+            kind: EntryKind::Http,
+            route: Some("/b".into()),
+        },
+    ];
+    let c = cand("s", "cmd/server/biz/handler/chat/x.go", 12, None);
+    let dir = tempfile::tempdir().unwrap();
+    let map = pre_assemble(&[c], &surface, dir.path());
+    let ev = map.values().next().unwrap();
+    let files: Vec<&str> = ev.entries.iter().map(|e| e.file.as_str()).collect();
+    assert!(
+        files.contains(&"cmd/server/biz/handler/chat/x.go"),
+        "same dir: {files:?}"
+    );
+    assert!(
+        files.contains(&"cmd/server/biz/handler/chat/sub/y.go"),
+        "child dir within 2 levels: {files:?}"
+    );
+    assert!(
+        !files.iter().any(|f| f.ends_with("_test.go")),
+        "test files never: {files:?}"
+    );
+    assert!(
+        !files.contains(&"cmd/server/biz/mw/user_auth.go"),
+        "sibling module is not same: {files:?}"
+    );
+}

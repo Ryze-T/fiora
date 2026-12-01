@@ -96,7 +96,18 @@ pub(crate) fn cmd_init(
 
     // 3. rule corpus as editable files (three-level, see `fiora rules list`)
     let user_rules = dirs_fiora().join("rules");
-    let sync = fiora_scanner::sync_builtin_copies(&user_rules).map_err(|e| e.to_string())?;
+    let sync = fiora_scanner::sync_builtin_copies(&user_rules).map_err(|e| {
+        // 只读的 rules 目录（沙箱 / 挂载 / 权限）此前只报一句 `Operation not permitted`，
+        // 用户不知道该改哪里。把根因和出口一起说清。
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            format!(
+                "rules 目录不可写：{}\n  → 设 FIORA_HOME 指向一个可写目录（如 /tmp/fiora-home），\n    运行时可用符号链接指回已有的 pi / opengrep",
+                user_rules.display()
+            )
+        } else {
+            e.to_string()
+        }
+    })?;
     if !sync.refreshed.is_empty() {
         println!(
             "rules:    {} builtin rule file(s) materialized/refreshed",

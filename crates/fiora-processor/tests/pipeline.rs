@@ -806,3 +806,260 @@ fn contract_repair_prompt_forbids_dropping_findings() {
         "{p}"
     );
 }
+
+#[test]
+fn composition_schema_matches_the_prompt_output_shape() {
+    // compose 规划会话的 structured output：schema 必须能接住 prompt 里示例的形状。
+    let schema = fiora_processor::composition_schema();
+    let reply = serde_json::json!({"compositions":[{"id":"C1","chain":["a","lead-0"],"pattern":"stacking",
+        "claim":"c","impact":"i","preconditions":["p"],"missing_link":""}]});
+    let ok = jsonschema_matches(&schema, &reply);
+    assert!(ok.is_empty(), "{ok:?}");
+    // 缺字段 / 未知 pattern 被拒
+    let bad = serde_json::json!({"compositions":[{"id":"C1","chain":[],"pattern":"weird","claim":"c","impact":"i","preconditions":[],"missing_link":""}]});
+    assert!(!jsonschema_matches(&schema, &bad).is_empty());
+}
+
+/// 极简 JSON Schema 子集校验（type/required/additionalProperties/enum/items），测试用。
+fn jsonschema_matches(schema: &serde_json::Value, v: &serde_json::Value) -> Vec<String> {
+    let mut errs = Vec::new();
+    match schema.get("type").and_then(|t| t.as_str()) {
+        Some("object") => {
+            let obj = match v.as_object() {
+                Some(o) => o,
+                None => return vec!["expected object".into()],
+            };
+            if let Some(req) = schema.get("required").and_then(|r| r.as_array()) {
+                for k in req {
+                    let k = k.as_str().unwrap();
+                    if !obj.contains_key(k) {
+                        errs.push(format!("missing {k}"));
+                    }
+                }
+            }
+            if schema.get("additionalProperties") == Some(&serde_json::Value::Bool(false)) {
+                if let Some(props) = schema.get("properties").and_then(|p| p.as_object()) {
+                    for k in obj.keys() {
+                        if !props.contains_key(k) {
+                            errs.push(format!("unexpected {k}"));
+                        }
+                    }
+                }
+            }
+            if let Some(props) = schema.get("properties").and_then(|p| p.as_object()) {
+                for (k, sub) in props {
+                    if let Some(val) = obj.get(k) {
+                        errs.extend(jsonschema_matches(sub, val));
+                    }
+                }
+            }
+        }
+        Some("array") => {
+            let arr = match v.as_array() {
+                Some(a) => a,
+                None => return vec!["expected array".into()],
+            };
+            if let Some(item) = schema.get("items") {
+                for x in arr {
+                    errs.extend(jsonschema_matches(item, x));
+                }
+            }
+        }
+        Some("string") => {
+            if !v.is_string() {
+                errs.push("expected string".into())
+            }
+        }
+        Some("integer") if !v.is_u64() && !v.is_i64() => errs.push("expected integer".into()),
+        _ => {}
+    }
+    if let Some(en) = schema.get("enum").and_then(|e| e.as_array()) {
+        if !en.contains(v) {
+            errs.push(format!("not in enum: {v}"));
+        }
+    }
+    errs
+}
+
+#[test]
+fn clean_verdict_leaves_a_trace() {
+    // 候选非空、模型返回空 findings + 空 refusals：账本必须写明「判为无问题」，不能一片空白。
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(root.join("api")).unwrap();
+    let ledger = Ledger::open(root.join(".fiora")).unwrap();
+    ledger.init_file("api/clean.go").unwrap();
+    ledger
+        .merge_candidates(
+            "api/clean.go",
+            vec![candidate("floor-ssrf-go", "api/clean.go", 3)],
+        )
+        .unwrap();
+    let script = r#"#!/usr/bin/env python3
+import sys, json
+prompt = sys.argv[-1]
+payload = {"findings": [], "refusals": []} if "evidence-backed code audit" in prompt else []
+ev = [{"type":"session","id":"s"},{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":json.dumps(payload)}]}},{"type":"message_update","usage":{"input":1,"output":1,"cost":{"total":0}}},{"type":"agent_settled","aborted":False}]
+print("\n".join(json.dumps(e) for e in ev))
+"#;
+    let bin = dir.path().join("fake-pi");
+    std::fs::write(&bin, script).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let runner = PiRunner::from_binary(bin);
+    let cfg = ProcessConfig {
+        revalidate: false,
+        ..Default::default()
+    };
+    process_pending(
+        &fiora_processor::RunContext {
+            runner: &runner,
+            root: &root,
+            ledger: &ledger,
+            run_id: "r",
+            prompts_dir: None,
+            tech_tags: &[],
+            info_md: "",
+            hunt_memo: None,
+        },
+        &cfg,
+    )
+    .unwrap();
+    let rec = ledger.load_file("api/clean.go").unwrap().unwrap();
+    let last = rec.analysis_history.last().unwrap();
+    assert!(last.summary.contains("judged clean"), "{}", last.summary);
+    assert_eq!(last.refused, Some(false));
+}
+
+#[test]
+fn batching_keeps_handler_and_implementation_together() {
+    // 真实仓库实测：handler 薄封装与实现文件按文件名顺序落在不同批，判定层只读到一行转发。
+    // 现在按调用图分批：handler 的被调文件优先塞进同一批。
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(root.join("cmd/handler")).unwrap();
+    std::fs::create_dir_all(root.join("internal/svc")).unwrap();
+    std::fs::write(
+        root.join("cmd/handler/get.go"),
+        "package handler\n\nfunc Get(id string) string { return svc.Load(id) }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("internal/svc/svc.go"),
+        "package svc\n\nfunc Load(id string) string { return id }\n",
+    )
+    .unwrap();
+    for i in 0..7 {
+        std::fs::write(
+            root.join(format!("cmd/handler/fill{i}.go")),
+            format!("package handler\n\nfunc F{i}() {{}}\n"),
+        )
+        .unwrap();
+    }
+    let mut work: Vec<(String, Vec<fiora_core::Candidate>)> = Vec::new();
+    // alphabetical order puts cmd/handler/* before internal/svc/*
+    for rel in [
+        "cmd/handler/fill0.go",
+        "cmd/handler/fill1.go",
+        "cmd/handler/fill2.go",
+        "cmd/handler/fill3.go",
+        "cmd/handler/get.go",
+        "internal/svc/svc.go",
+    ] {
+        work.push((rel.to_string(), vec![candidate("x", rel, 1)]));
+    }
+    let batches = fiora_processor::batch_by_call_graph(work, 5, &root);
+    let together = batches.iter().any(|b| {
+        let files: Vec<&str> = b.iter().map(|(r, _)| r.as_str()).collect();
+        files.contains(&"cmd/handler/get.go") && files.contains(&"internal/svc/svc.go")
+    });
+    assert!(
+        together,
+        "handler + implementation must share a batch: {:?}",
+        batches
+            .iter()
+            .map(|b| b.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    );
+    // no file lost, no file twice
+    let mut all: Vec<String> = batches.iter().flatten().map(|(r, _)| r.clone()).collect();
+    all.sort();
+    assert_eq!(all.len(), 6);
+}
+
+#[test]
+fn noisy_rules_are_flagged_from_verdict_history() {
+    use fiora_processor::noisy_rules;
+    let dir = TempDir::new().unwrap();
+    let ledger = Ledger::open(dir.path().join(".fiora")).unwrap();
+    let mk = |slug: &str, fp: bool, n: usize| {
+        for i in 0..n {
+            let f = fiora_core::Finding {
+                id: format!("{slug}-{i}"),
+                slug: slug.into(),
+                title: "t".into(),
+                severity: fiora_core::Severity::High,
+                severity_source: fiora_core::SeveritySource::Judge,
+                category: slug.into(),
+                file: "a.go".into(),
+                line: 1,
+                end_line: None,
+                sink_symbol: format!("s{i}"),
+                enclosing_fn: "f".into(),
+                probe_shape: None,
+                description: String::new(),
+                impact: None,
+                preconditions: vec![],
+                data_flow: None,
+                evidence_ref: None,
+                repro_pack: None,
+                verdict: Some(fiora_core::Verdict {
+                    conclusion: if fp {
+                        fiora_core::VerdictConclusion::FalsePositive
+                    } else {
+                        fiora_core::VerdictConclusion::TruePositive
+                    },
+                    confidence: fiora_core::Confidence::High,
+                    evidence_ref: None,
+                    reasoning: "r".into(),
+                    rebuttals: fiora_core::RebuttalAnswers {
+                        parameterized: None,
+                        reachable: None,
+                        business_method: None,
+                        allowlisted: None,
+                        user_input_controlled: None,
+                        protected_by_guard: None,
+                        notes: String::new(),
+                    },
+                }),
+                chain_ids: vec![],
+                agent: None,
+                verification: None,
+                verification_history: vec![],
+                revalidated_at: None,
+                reach_tier: None,
+            };
+            ledger.upsert_finding(f).unwrap();
+        }
+    };
+    mk("floor-headerinjection-go", true, 9);
+    mk("floor-headerinjection-go", false, 1);
+    mk("taint-go-sqli", false, 5);
+    mk("floor-xss-node", true, 3); // too few samples
+    let noisy = noisy_rules(&ledger, 5);
+    assert!(noisy.contains_key("floor-headerinjection-go"), "{noisy:?}");
+    assert!(!noisy.contains_key("taint-go-sqli"));
+    assert!(!noisy.contains_key("floor-xss-node"), "min_samples gate");
+}
+
+#[test]
+fn json_repair_prompt_forbids_reinvestigation() {
+    // 冷跑实测：JSON 修复轮里模型把它当成「重新调查」，返回一条 refusal 说「需先读文件」，
+    // 一条 TP 就这样丢了。格式修复的职责只有重发 JSON。
+    use fiora_processor::prompts::json_repair_prompt;
+    let p = json_repair_prompt("TASK", "{\"findings\":[{\"slug\":\"x\"}");
+    assert!(p.contains("FORMAT repair, not a re-investigation"), "{p}");
+    assert!(p.contains("do NOT call tools"), "{p}");
+}

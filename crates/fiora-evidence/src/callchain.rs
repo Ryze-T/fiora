@@ -1233,6 +1233,30 @@ impl CallIndex {
     /// 候选调用点（file:line）→ 反向 2~3 跳调用链。
     /// 索引到的函数名（跨语言统一 IR）。诊断与测试断言用：
     /// 「这个文件到底有没有被正确语法解析出来」只能靠它验证。
+    /// 文件 → 它直接调用的函数所在文件（去重）。用于**按调用关系分批**：
+    /// handler 薄封装和它调用的实现文件放进同一批判定，否则判定层只读到
+    /// `internalchat.GetMessages(ctx, id)` 这一行，看不到实现里的归属校验缺失
+    /// （真实仓库实测：H2 IDOR 因 handler 与实现不在同一批被漏判）。
+    pub fn callee_files(&self, file: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for f in self.funcs.values().filter(|f| f.file == file) {
+            for (i, e) in self.calls.iter().enumerate() {
+                let _ = i;
+                if e.caller != f.id {
+                    continue;
+                }
+                if let Some(rid) = &e.callee_resolved {
+                    if let Some(callee) = self.funcs.get(rid) {
+                        if callee.file != file && !out.contains(&callee.file) {
+                            out.push(callee.file.clone());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn function_names(&self) -> Vec<&str> {
         self.funcs.values().map(|f| f.name.as_str()).collect()
     }

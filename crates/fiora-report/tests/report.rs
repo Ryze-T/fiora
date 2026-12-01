@@ -130,13 +130,16 @@ fn sample() -> ReportData {
             VerdictConclusion::TruePositive,
             "insecure-deserialization",
         ),
-        finding(
-            "f2",
-            "SSRF：/proxy URL 用户可控",
-            Severity::High,
-            VerdictConclusion::TruePositive,
-            "ssrf",
-        ),
+        Finding {
+            sink_symbol: "http.Get".into(),
+            ..finding(
+                "f2",
+                "SSRF：/proxy URL 用户可控",
+                Severity::High,
+                VerdictConclusion::TruePositive,
+                "ssrf",
+            )
+        },
         finding(
             "f3",
             "越权读取",
@@ -288,9 +291,10 @@ fn finding_cards_use_template_contract() {
         "preconditions must render"
     );
 
-    // mermaid 流程图（证据链驱动）
-    assert!(html.contains("flowchart LR"), "mermaid flow required");
-    assert!(html.contains("pickle.loads"), "sink in mermaid");
+    // 链路一行（纯文本，逐跳带 quality 标签）；mermaid 只留给攻击链卡
+    assert!(html.contains("链路"), "flow line required");
+    assert!(html.contains("pickle.loads"), "sink in flow line");
+    assert!(html.contains("[traced]"), "hop quality visible");
 }
 
 #[test]
@@ -355,7 +359,7 @@ fn rce_extraction_and_negative_cards() {
     );
     assert!(
         html.contains(fiora_report::MERMAID_TAG),
-        "mermaid renderer must be vendored inline when diagrams exist"
+        "mermaid renderer must be vendored inline when CHAIN diagrams exist"
     );
     assert!(!html.contains("cdn.jsdelivr"), "no CDN references");
 }
@@ -523,4 +527,59 @@ fn report_diff_classifies_changes_against_the_previous_report() {
     let html = render_html(&data);
     assert!(html.contains("自上一份报告"), "diff 段落必须渲染");
     assert!(html.contains("升级（1）"));
+}
+
+#[test]
+fn finding_cards_alone_do_not_pull_in_mermaid() {
+    // 真实仓库实测：无链报告 3.6MB，其中 3.3MB 是 mermaid——每张发现卡都画流程图。
+    // 现在发现卡只用纯文本链路，mermaid 只在有攻击链时内嵌。
+    let mut d = sample();
+    d.chains.clear();
+    let html = render_html(&d);
+    assert!(!html.contains("flowchart LR"), "no per-card mermaid");
+    assert!(
+        !html.contains(fiora_report::MERMAID_TAG),
+        "no renderer without chains"
+    );
+    assert!(html.contains("链路"), "plain flow line still present");
+}
+
+#[test]
+fn same_sink_different_category_folds_into_one_card() {
+    // 真实仓库实测：user_auth.go:134 同一个 GetHeader 被判成 missing-authorization + idor 两条 CRITICAL。
+    // 账本不合并（身份含类别），报告只出一张卡，另一条折叠进「同类判定」。
+    let mut a = finding(
+        "fa",
+        "头伪造身份",
+        Severity::Critical,
+        VerdictConclusion::TruePositive,
+        "missing-authorization",
+    );
+    a.sink_symbol = "c.GetHeader".into();
+    a.file = "mw/user_auth.go".into();
+    let mut b = finding(
+        "fb",
+        "头声明身份致越权",
+        Severity::High,
+        VerdictConclusion::TruePositive,
+        "idor",
+    );
+    b.sink_symbol = "c.GetHeader".into();
+    b.file = "mw/user_auth.go".into();
+    let mut d = sample();
+    d.findings = vec![a, b];
+    d.chains.clear();
+    let (rce, other, _) = fiora_report::partition_findings(&d);
+    assert_eq!(
+        rce.len() + other.len(),
+        1,
+        "only one card for the same sink"
+    );
+    let html = render_html(&d);
+    assert!(html.contains("同类判定"), "folded duplicate is visible");
+    assert!(html.contains("idor"), "folded category named");
+    assert!(
+        !html.contains("id=\"finding-fb\""),
+        "shadowed duplicate has no own card"
+    );
 }

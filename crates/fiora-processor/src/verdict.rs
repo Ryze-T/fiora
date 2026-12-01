@@ -274,6 +274,38 @@ pub fn run_json_with_repair<T: serde::de::DeserializeOwned>(
 pub fn parse_judge_output(text: &str) -> Result<JudgeOutput, String> {
     let slice = extract_json(text);
 
+    // 合法 JSON 但 `repro_pack` 嵌在 `verdict` 里（冷跑实测的确定性错位）：这是**位置**
+    // 错误不是内容错误。先把它提回顶层再解析——比让模型重发一轮（它常常原样重发）可靠。
+    // 只认这一个已观测到的形状；没有嵌套时原样走下面的路径。
+    let lifted: Option<serde_json::Value> = serde_json::from_str::<serde_json::Value>(slice)
+        .ok()
+        .map(|mut v| {
+            let mut n = 0;
+            if let Some(findings) = v.get_mut("findings").and_then(|f| f.as_array_mut()) {
+                for f in findings.iter_mut().filter(|f| f.is_object()) {
+                    let nested = f
+                        .get_mut("verdict")
+                        .and_then(|v| v.as_object_mut())
+                        .and_then(|v| v.remove("repro_pack"));
+                    if let Some(rp) = nested {
+                        if f.get("repro_pack").is_none() {
+                            f["repro_pack"] = rp;
+                            n += 1;
+                        }
+                    }
+                }
+            }
+            (v, n)
+        })
+        .filter(|(_, n)| *n > 0)
+        .map(|(v, _)| v);
+
+    if let Some(v) = lifted {
+        if let Ok(out) = serde_json::from_value::<JudgeOutput>(v) {
+            return validate(out);
+        }
+    }
+
     // Accept both the object form {"findings":[...],"refusals":[...]} and a
     // bare array of findings.
     if let Ok(out) = serde_json::from_str::<JudgeOutput>(slice) {
@@ -1215,5 +1247,21 @@ mod repro_alias_tests {
             out.findings[0].repro_pack.as_ref().unwrap().actual,
             "imported"
         );
+    }
+}
+
+#[cfg(test)]
+mod lift_tests {
+    use super::parse_judge_output;
+
+    #[test]
+    fn repro_pack_nested_in_verdict_is_lifted_to_top_level() {
+        // 冷跑实测（mimo + structured output）：repro_pack 嵌在 verdict 里，JSON 合法、内容完整，
+        // 只是位置错。修复轮模型原样重发，整条 TP 丢掉。现在直接提回顶层。
+        let text = r#"{"findings":[{"slug":"ssti","category":"ssti","title":"/hello 接口 SSTI","severity":"CRITICAL","file":"templ.py","line":3,"sink_symbol":"render_template_string","enclosing_fn":"hello","description":"用户输入拼进模板。","impact":"RCE。","preconditions":["默认可打"],"reach_tier":"unconditional","evidence":{"entries":[{"symbol":"GET /hello","file":"templ.py","line":2}],"call_chain":[{"from":"GET /hello","to":"render_template_string","quality":"traced"}],"sources":[]},"verdict":{"conclusion":"true-positive","confidence":"high","evidence_ref":"auto","reasoning":"六问不成立。","rebuttals":{"reachable":true,"notes":"n"},"repro_pack":{"preconditions":[],"request":"curl /hello?name={{7*7}}","expected":"字面量","actual":"49","status":"inferred"}}}],"refusals":[]}"#;
+        let out = parse_judge_output(text).expect("nested repro_pack must be lifted");
+        assert_eq!(out.findings.len(), 1);
+        assert!(out.findings[0].repro_pack.is_some());
+        assert_eq!(out.findings[0].repro_pack.as_ref().unwrap().actual, "49");
     }
 }
