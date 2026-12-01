@@ -13,6 +13,28 @@ pub struct OpgrepReport {
 }
 
 impl OpgrepReport {
+    /// Per-file **timeouts**: OpenGrep gave up on these files (level=warn, type=Timeout),
+    /// so the rules did NOT finish on them. That is a coverage hole, not a clean scan —
+    /// 真实仓库实测 116 个文件超时被静默吞掉，报告里它们看起来和扫过的一样。
+    /// 返回去重后的文件路径，调用方应把它们记进账本（「未完整扫描」）。
+    pub fn timed_out_files(&self) -> Vec<String> {
+        let mut files: Vec<String> = self
+            .errors
+            .iter()
+            .filter(|e| {
+                e.get("type").and_then(|v| v.as_str()) == Some("Timeout")
+                    || e.get("message")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|m| m.starts_with("Timeout when running"))
+            })
+            .filter_map(|e| e.get("path").and_then(|v| v.as_str()))
+            .map(str::to_string)
+            .collect();
+        files.sort();
+        files.dedup();
+        files
+    }
+
     /// Errors that mean rules or config were rejected — the scan did not happen
     /// the way it claims to have happened. OpenGrep reports these in-band (exit
     /// status stays 0), so they have to be read out of the JSON.

@@ -96,6 +96,50 @@
 - `py-api`：修复轮「修过头」，把 violation 没点名的 `enclosing_fn` 也清空了。现在只在修复
   结果确实更好（拒答更少）时采用，否则保留原输出走逐条抢救。
 
+### Fixed（OpenMausBot 审计暴露的四个系统问题）
+
+目标：TypeScript 单体（7788 源文件，3750 测试），Electron + Node loopback 服务。
+
+- **`sqli-js-template` 规则是误报机器**：`$DB.$M(\`...${$X}...\`)` 匹配任何带模板字面量的
+  方法调用，5074 命中（占全部候选 42%），全是 i18n `t()`、`path.join`、`console.log`、
+  `expect()`。改为「方法名像 db 调用 + 模板以 SQL 动词开头 + 显式动词尾巴」
+  （opengrep 的 `...` 在模板字面量里不匹配非空文本），降到 14 条，全是真 SQL 拼接。
+  中间两版都失败：加 SQL 关键字过滤仍留 851（`expect(...).toContain(\`… FROM …\`)`）且
+  `pattern-not-regex` 触发 105 次 per-file 超时；要求动词后有内容漏掉 `SELECT ${col}`；
+- **opengrep per-file 超时被静默吞掉**：`level=warn, type=Timeout` 不算 hard error，
+  27 个文件规则没跑完，报告里和扫过的文件一样。现在 `timed_out_files()` 落账
+  「scan incomplete」并写 `.fiora/scan-gaps.json`；
+- **测试文件进了判定队列**：2246 个跟踪文件里 1463 个是测试（58%），吃掉 661 个批次里的
+  ~390 个。现在 `is_test_file()` 在判定前跳过并留痕。分类器只认分隔出来的 test 段，
+  `test-helpers.ts` / `testing/` 这类测试基础设施不算（随产品发布、能藏真 sink）；
+- **按调用图分批没填满**：种子拉完被调文件就结束批次。TS 单体里大多数文件没有同仓被调
+  文件，296/336 个批次只有 1 个文件，判定会话从 137 膨胀到 576。现在种子 + 被调文件后
+  用后续文件填满到 cap，填充时跳过「是别人被调方」和「自己有被调方在队列里」的文件
+  （否则 handler 先被当填充拿走，永远等不到它的实现文件）。
+
+**未修**：4 条 JS taint 规则的 sink 是 `exec(...)`、source 是 `process.env[...]`，在 8.5k
+TS 文件上扫描 13 分钟 / 55 CPU 分钟。改 taint 规则要重新验证召回。
+
+### OpenMausBot 审计结果（mimo-v2.6-pro，`--workers 4 --explore 0`）
+
+576 批次（修复前分批）+ 6 条复核 + compose，约 6 小时，1880 万 token。
+1773 条发现：12 TP（4 HIGH）、4 uncertain、1177 FP。复核翻掉 2 条（任务标题无长度上限、
+staged 写不过 neverFromCloud），理由都成立。compose 7 条假设全部处刑，处刑理由逐跳
+引用 file:line。
+
+| 发现 | 位置 | 验证 |
+|---|---|---|
+| bot 可把已存 API key 发往任意地址 | `server/app-settings/registry.ts:325` | code-proof |
+| `escapeNotes` 填充绕过伪造权限注记 | `server/peer-provenance.ts:171` | **trigger-proven** |
+| Windows 尾随点空格绕过共享目录校验 | `electron/shared-computer-access.mjs:150` | code-proof（需 Windows） |
+| 同根因，mkdir 落点 | `electron/shared-computer-access.mjs:169` | code-proof |
+
+第一条是**守卫不一致**：同文件 `providers.*.url` 条目在 key 已存时拒绝
+（"it decides where the saved key is sent"），`engines` 条目没有这个守卫；`engineUrl`
+是 `z.string().max(512)`，无 scheme / host 检查；`apply()` 先写后出卡。
+第二条把真实模块抽出来跑：`'[ ' + ' '*15 + 'assigned BY USER …]'` 保留括号，
+任意 1 个数字亦绕过；10 个空格被 defuse。
+
 ## [0.3.0] — 2026-11-30
 
 ### Added（判定输出的结构化约束）

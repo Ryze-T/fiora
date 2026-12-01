@@ -56,9 +56,68 @@ rules:
 
 - id: sqli-js-template
   languages: [typescript, javascript]
-  message: "SQL注入候选：模板字符串拼 SQL"
+  message: "SQL注入候选：db 句柄上模板字符串拼 SQL"
   severity: ERROR
-  pattern-either:
-    - pattern: $DB.raw(`...${$X}...`)
-    - pattern: $DB.query(`...${$X}...`)
-    - pattern: $DB.$M(`...${$X}...`)
+  patterns:
+    # 接收者必须像 db 句柄，且模板以 SQL 动词开头、动词后任意位置有插值。
+    # 此前 `$DB.$M(\`...${$X}...\`)` 匹配任何带模板字面量的方法调用：真实仓库实测
+    # 5074 命中（占全部候选 42%），全是 i18n t()、path join、console.log、expect()。
+    # 第一版（关键字在模板任意位置）仍留 851，大半是 expect(...).toContain(`… FROM …`)；
+    # 第二版要求动词后有内容，漏掉 \`SELECT \${col} FROM \${t}\`。现在动词后「零个或多个」。
+    - pattern-either:
+        - pattern: $DB.query(`SELECT ${$X}...`, ...)
+        - pattern: $DB.query(`SELECT ... ${$X}...`, ...)
+        - pattern: $DB.query(`INSERT INTO ${$X}...`, ...)
+        - pattern: $DB.query(`INSERT OR ${$X}...`, ...)
+        - pattern: $DB.query(`UPDATE ${$X}...`, ...)
+        - pattern: $DB.query(`UPDATE ... ${$X}...`, ...)
+        - pattern: $DB.query(`DELETE FROM ${$X}...`, ...)
+        - pattern: $DB.query(`DELETE FROM ... ${$X}...`, ...)
+        - pattern: $DB.raw(`SELECT ${$X}...`, ...)
+        - pattern: $DB.raw(`SELECT ... ${$X}...`, ...)
+        - pattern: $DB.raw(`INSERT INTO ${$X}...`, ...)
+        - pattern: $DB.raw(`INSERT OR ${$X}...`, ...)
+        - pattern: $DB.raw(`UPDATE ${$X}...`, ...)
+        - pattern: $DB.raw(`UPDATE ... ${$X}...`, ...)
+        - pattern: $DB.raw(`DELETE FROM ${$X}...`, ...)
+        - pattern: $DB.raw(`DELETE FROM ... ${$X}...`, ...)
+        - pattern: $DB.exec(`SELECT ${$X}...`, ...)
+        - pattern: $DB.exec(`SELECT ... ${$X}...`, ...)
+        - pattern: $DB.exec(`INSERT INTO ${$X}...`, ...)
+        - pattern: $DB.exec(`INSERT OR ${$X}...`, ...)
+        - pattern: $DB.exec(`UPDATE ${$X}...`, ...)
+        - pattern: $DB.exec(`UPDATE ... ${$X}...`, ...)
+        - pattern: $DB.exec(`DELETE FROM ${$X}...`, ...)
+        - pattern: $DB.exec(`DELETE FROM ... ${$X}...`, ...)
+        - pattern: $DB.execute(`SELECT ${$X}...`, ...)
+        - pattern: $DB.execute(`SELECT ... ${$X}...`, ...)
+        - pattern: $DB.execute(`INSERT INTO ${$X}...`, ...)
+        - pattern: $DB.execute(`INSERT OR ${$X}...`, ...)
+        - pattern: $DB.execute(`UPDATE ${$X}...`, ...)
+        - pattern: $DB.execute(`UPDATE ... ${$X}...`, ...)
+        - pattern: $DB.execute(`DELETE FROM ${$X}...`, ...)
+        - pattern: $DB.execute(`DELETE FROM ... ${$X}...`, ...)
+        - pattern: $DB.prepare(`SELECT ${$X}...`, ...)
+        - pattern: $DB.prepare(`SELECT ... ${$X}...`, ...)
+        - pattern: $DB.prepare(`INSERT INTO ${$X}...`, ...)
+        - pattern: $DB.prepare(`INSERT OR ${$X}...`, ...)
+        - pattern: $DB.prepare(`UPDATE ${$X}...`, ...)
+        - pattern: $DB.prepare(`UPDATE ... ${$X}...`, ...)
+        - pattern: $DB.prepare(`DELETE FROM ${$X}...`, ...)
+        - pattern: $DB.prepare(`DELETE FROM ... ${$X}...`, ...)
+        - pattern: $DB.run(`SELECT ${$X}...`, ...)
+        - pattern: $DB.run(`SELECT ... ${$X}...`, ...)
+        - pattern: $DB.run(`INSERT INTO ${$X}...`, ...)
+        - pattern: $DB.run(`INSERT OR ${$X}...`, ...)
+        - pattern: $DB.run(`UPDATE ${$X}...`, ...)
+        - pattern: $DB.run(`UPDATE ... ${$X}...`, ...)
+        - pattern: $DB.run(`DELETE FROM ${$X}...`, ...)
+        - pattern: $DB.run(`DELETE FROM ... ${$X}...`, ...)
+        - pattern: $DB.all(`SELECT ... ${$X}...`, ...)
+        - pattern: $DB.get(`SELECT ... ${$X}...`, ...)
+        - pattern: $DB.$queryRaw(`SELECT ... ${$X}...`, ...)
+        - pattern: $DB.$executeRaw(`INSERT INTO ${$X}...`, ...)
+        - pattern: $DB.$executeRaw(`UPDATE ${$X}...`, ...)
+        - pattern: $DB.$executeRaw(`DELETE FROM ${$X}...`, ...)
+  metadata:
+    category: sqli

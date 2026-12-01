@@ -208,3 +208,26 @@ fn servlet_entries_are_enumerated() {
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn timed_out_files_are_surfaced_not_swallowed() {
+    // 真实仓库实测：opengrep 对 116 个文件超时（level=warn, type=Timeout），规则没跑完，
+    // 此前被静默吞掉——报告里它们和扫过的文件看起来一样。
+    let report: fiora_scanner::OpgrepReport = serde_json::from_str(
+        r#"{"results":[],"errors":[
+            {"code":2,"level":"warn","type":"Timeout","message":"Timeout when running r on server/index.test.ts:\n ","path":"server/index.test.ts","rule_id":"r"},
+            {"code":2,"level":"warn","type":"Timeout","message":"Timeout when running r on server/index.test.ts:\n ","path":"server/index.test.ts","rule_id":"r2"},
+            {"code":2,"level":"warn","type":"Timeout","message":"Timeout when running r on src/a.tsx:\n ","path":"src/a.tsx","rule_id":"r"},
+            {"code":1,"level":"info","type":"Other","message":"irrelevant","path":"x.ts"}
+        ]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        report.timed_out_files(),
+        vec!["server/index.test.ts", "src/a.tsx"]
+    );
+    assert!(
+        report.hard_errors().is_empty(),
+        "timeouts are not hard errors"
+    );
+}

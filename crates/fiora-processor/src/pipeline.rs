@@ -130,6 +130,32 @@ pub fn process_pending(
         let Some(rec) = ledger.load_file(&rel).map_err(PipelineError::Io)? else {
             continue;
         };
+        // 测试文件不进判定：规则照扫（便宜），但测试夹具里的 `exec("rm -rf")` 不是漏洞，
+        // 让模型判它是纯浪费。真实仓库实测 1935/3303 个跟踪文件是测试，占 661 个判定批次
+        // 的 ~390 个。显式落账为 skipped（不静默），`--severity all` 下也不展示。
+        if is_test_file(&rel) {
+            ledger
+                .append_analysis(
+                    &rel,
+                    fiora_core::AnalysisEntry {
+                        run_id: run_id.to_string(),
+                        agent: agent_prov(run_id, "none", "none", "none", None),
+                        at: fiora_core::util::now_iso(),
+                        summary: format!(
+                            "test file: {} candidate(s) not judged (fixtures are not production code)",
+                            rec.candidates.len()
+                        ),
+                        finding_ids: vec![],
+                        refused: None,
+                        refusal_note: None,
+                    },
+                )
+                .map_err(PipelineError::Io)?;
+            ledger
+                .complete(&rel, FileStatus::Skipped)
+                .map_err(PipelineError::Io)?;
+            continue;
+        }
         if rec.candidates.is_empty() {
             ledger
                 .append_analysis(
@@ -603,6 +629,38 @@ fn run_triage(
     Ok(map)
 }
 
+/// 测试文件判定：`*.test.ts` / `*.spec.ts` / `*_test.go` / `*Test.java` / `test_*` / `tests/` 目录。
+/// 只认这些确定形状；`latest.ts` / `contest.ts` 这类不含分隔符的不算。
+pub fn is_test_file(rel: &str) -> bool {
+    let lower_rel = rel.to_ascii_lowercase();
+    let name = lower_rel
+        .rsplit('/')
+        .next()
+        .unwrap_or(&lower_rel)
+        .to_string();
+    let name = name.as_str();
+    let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
+    // 只认「分隔出来的」test 段：`index.test.ts` / `foo_spec.go` / `bar-e2e.ts`。
+    // `test-helpers.ts` / `testing/` 是**测试基础设施**，会随产品发布、能藏真 sink，不算。
+    let segs: Vec<&str> = stem.split(['.', '_', '-']).collect();
+    let last_is_test = segs.len() >= 2 && matches!(*segs.last().unwrap(), "test" | "spec" | "e2e");
+    last_is_test
+        || name.ends_with("_test.go")
+        || name.ends_with("test.java")
+        || name.ends_with("test.kt")
+        || name.ends_with("tests.cs")
+        || name.starts_with("test_")
+        || name == "conftest.py"
+        || lower_rel.contains("/tests/")
+        || lower_rel.contains("/__tests__/")
+        || lower_rel.contains("/e2e/")
+        || lower_rel.contains("/fixtures/")
+        // 仓库根下的 `tests/…`（没有前导斜杠）
+        || lower_rel.starts_with("tests/")
+        || lower_rel.starts_with("e2e/")
+        || lower_rel.starts_with("fixtures/")
+}
+
 /// 按调用关系分批：先按优先级顺序（调用方已排好），把每个文件和它的被调文件
 /// （若也在待判队列里）尽量塞进同一批，直到达到 `batch_files`。调用图来自 L2 索引
 /// （内容哈希缓存，增量复跑不重算）。索引不可用时退化为顺序切分。
@@ -618,6 +676,10 @@ pub fn batch_by_call_graph(
     let mut batches: Vec<Vec<(String, Vec<fiora_core::Candidate>)>> = Vec::new();
     let mut taken: std::collections::HashSet<String> = Default::default();
     let cap = batch_files.max(1);
+    // 种子顺序沿用 triage 优先级；每个批次 = 种子 + 它的被调文件（若也在队列里），
+    // **再用后续未取的种子填满到 cap**。此前只放种子 + 被调文件：TS 单体仓库里
+    // 大多数文件没有同仓被调文件（都在 node_modules），于是 296/336 个批次只有 1 个文件，
+    // 判定会话数从 137 膨胀到 576（真实仓库实测）。
     while let Some(seed) = order.iter().find(|f| !taken.contains(*f)).cloned() {
         let mut batch: Vec<(String, Vec<fiora_core::Candidate>)> = Vec::new();
         let mut queue: Vec<String> = vec![seed.clone()];
@@ -629,11 +691,43 @@ pub fn batch_by_call_graph(
             if let Some(c) = by_file.remove(&f) {
                 batch.push((f.clone(), c));
             }
-            // 被调文件优先入队（同批），再是调用方文件（反向也相关）
+            // 被调文件优先入队（同批）
             for callee in index.callee_files(&f) {
                 if by_file.contains_key(&callee) && !taken.contains(&callee) {
                     queue.push(callee);
                 }
+            }
+        }
+        // 填满：按原顺序取下一个未取的文件。**跳过是别的文件被调方的文件**——
+        // 它们该和自己的调用方同批，而不是被当作填充料抢走（否则 handler 永远等不到
+        // 它的实现文件：实现文件先被前面的批次当填充拿走了）。
+        // 先算出「还有谁在等它的被调方」的集合，再填充（避免借用冲突）
+        // 受保护的不只是「被调方」，还有「自己有被调方在队列里的调用方」——
+        // 否则 handler 会先被前面的批次当填充拿走，永远轮不到它当种子去拉实现文件。
+        let mut protected: std::collections::HashSet<String> = Default::default();
+        for o in order.iter().filter(|o| !taken.contains(*o)) {
+            let callees: Vec<String> = index
+                .callee_files(o)
+                .into_iter()
+                .filter(|c| by_file.contains_key(c))
+                .collect();
+            if !callees.is_empty() {
+                protected.insert(o.clone());
+                for c in callees {
+                    protected.insert(c);
+                }
+            }
+        }
+        for f in order.iter() {
+            if batch.len() >= cap {
+                break;
+            }
+            if taken.contains(f) || protected.contains(f) {
+                continue;
+            }
+            taken.insert(f.clone());
+            if let Some(c) = by_file.remove(f) {
+                batch.push((f.clone(), c));
             }
         }
         if !batch.is_empty() {

@@ -123,7 +123,13 @@ fn dry_run_estimate(
             candidates += rec.candidates.len();
         }
     }
-    let pending = ledger.pending().map_err(|e| e.to_string())?.len();
+    // 与 process_pending 同口径：测试文件在判定前跳过，不算进批次数
+    let pending = ledger
+        .pending()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|rel| !fiora_processor::is_test_file(rel))
+        .count();
     let judge_batches = pending.div_ceil(5);
     let uncovered = source_files.saturating_sub(covered);
     let sweep = super::explore::sweep_sessions(uncovered);
@@ -261,6 +267,53 @@ pub(crate) fn cmd_scan(root: &Path) -> Result<(), String> {
                 ledger
                     .replace_rule_candidates(file, list.clone())
                     .map_err(|e| e.to_string())?;
+            }
+            // 超时文件 = 规则没跑完 = 覆盖缺口。此前被静默吞掉（真实仓库实测 116 个文件），
+            // 报告里它们和扫过的文件看起来一样。现在显式落账：每个超时文件一条
+            // 「scan incomplete」记录，并写进 surface.json 旁的 scan-gaps.json 供报告覆盖率引用。
+            let timed_out = report.timed_out_files();
+            if !timed_out.is_empty() {
+                let root_str = root.to_string_lossy().to_string();
+                let gaps: Vec<String> = timed_out
+                    .iter()
+                    .map(|p| {
+                        let rel = p.strip_prefix(&root_str).unwrap_or(p);
+                        rel.trim_start_matches('/').to_string()
+                    })
+                    .collect();
+                for rel in &gaps {
+                    ledger.init_file(rel).map_err(|e| e.to_string())?;
+                    ledger
+                        .append_analysis(
+                            rel,
+                            fiora_core::AnalysisEntry {
+                                run_id: "scan".to_string(),
+                                agent: fiora_core::AgentProvenance {
+                                    backend: "opengrep".into(),
+                                    model: "timeout".into(),
+                                    thinking_level: "none".into(),
+                                    run_id: "scan".into(),
+                                    session_id: None,
+                                    cost: None,
+                                },
+                                at: fiora_core::util::now_iso(),
+                                summary: "scan incomplete: opengrep timed out on this file; rules did not finish".to_string(),
+                                finding_ids: vec![],
+                                refused: Some(true),
+                                refusal_note: Some("opengrep per-file timeout — coverage gap".into()),
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+                std::fs::write(
+                    base.join("scan-gaps.json"),
+                    serde_json::to_string_pretty(&gaps).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+                eprintln!(
+                    "opengrep: {} file(s) timed out — rules did NOT finish on them (coverage gap, see .fiora/scan-gaps.json)",
+                    gaps.len()
+                );
             }
             println!(
                 "opengrep: {} candidates across {} files",

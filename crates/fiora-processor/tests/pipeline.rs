@@ -1063,3 +1063,65 @@ fn json_repair_prompt_forbids_reinvestigation() {
     assert!(p.contains("FORMAT repair, not a re-investigation"), "{p}");
     assert!(p.contains("do NOT call tools"), "{p}");
 }
+
+#[test]
+fn test_files_are_skipped_with_a_trace() {
+    use fiora_processor::is_test_file;
+    for f in [
+        "server/index.test.ts",
+        "src/a.spec.tsx",
+        "internal/x/svc_test.go",
+        "pkg/FooTest.java",
+        "tests/util.py",
+        "src/__tests__/a.ts",
+        "e2e/login.spec.ts",
+        "python/test_auth.py",
+        "conftest.py",
+        "src/fixtures/seed.ts",
+    ] {
+        assert!(is_test_file(f), "{f}");
+    }
+    for f in [
+        "server/latest.ts",
+        "src/contest.ts",
+        "internal/testify.go",
+        "src/testing/fake-login-page.ts",
+        "server/test-helpers.ts",
+        "app.py",
+    ] {
+        // test-helpers / testing dirs are NOT test files: they ship and can hold real sinks
+        assert!(!is_test_file(f), "{f}");
+    }
+}
+
+#[test]
+fn batching_fills_to_capacity_when_files_have_no_callees() {
+    // 真实仓库实测（TS 单体，8k 文件）：大多数文件没有同仓被调文件，按调用图分批后
+    // 296/336 个批次只有 1 个文件，判定会话从 137 膨胀到 576。种子 + 被调文件之后要填满。
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    for i in 0..12 {
+        std::fs::write(
+            root.join(format!("a/f{i}.go")),
+            format!("package a\n\nfunc F{i}() {{}}\n"),
+        )
+        .unwrap();
+    }
+    let work: Vec<(String, Vec<fiora_core::Candidate>)> = (0..12)
+        .map(|i| {
+            (
+                format!("a/f{i}.go"),
+                vec![candidate("x", &format!("a/f{i}.go"), 1)],
+            )
+        })
+        .collect();
+    let batches = fiora_processor::batch_by_call_graph(work, 5, &root);
+    assert_eq!(
+        batches.len(),
+        3,
+        "12 leaf files → 3 full batches: {:?}",
+        batches.iter().map(|b| b.len()).collect::<Vec<_>>()
+    );
+    assert!(batches.iter().all(|b| b.len() == 5 || b.len() == 2));
+}
