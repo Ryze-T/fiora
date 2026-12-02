@@ -74,10 +74,65 @@ pub fn scan(
     rule_dirs: &[PathBuf],
     root: &Path,
 ) -> Result<OpgrepReport, OpenGrepError> {
+    scan_with(binary, rule_dirs, root, &ScanOptions::default())
+}
+
+/// 扫描选项。
+#[derive(Debug, Clone, Default)]
+pub struct ScanOptions {
+    /// `--exclude` glob：跳过非生产代码（测试 / 生成代码 / vendor）。
+    /// 真实仓库实测：3750 个测试文件占扫描时间大半，且判定层本来就会跳过它们。
+    pub excludes: Vec<String>,
+    /// 只扫这些 glob（`--include`）。用于「两遍扫」：先用 pattern 规则全仓扫，
+    /// 再只对同时命中 source 与 sink 的文件跑 taint。
+    pub includes: Vec<String>,
+}
+
+/// 非生产代码的排除 glob。与 `fiora_processor::is_test_file` 同口径，但这里是
+/// glob（opengrep 不支持正则），所以只列确定形状。
+pub const NON_PRODUCTION_EXCLUDES: &[&str] = &[
+    "*.test.ts",
+    "*.test.tsx",
+    "*.test.js",
+    "*.test.mjs",
+    "*.spec.ts",
+    "*.spec.tsx",
+    "*.spec.js",
+    "*_test.go",
+    "*Test.java",
+    "*Tests.java",
+    "test_*.py",
+    "*/tests/*",
+    "*/__tests__/*",
+    "*/e2e/*",
+    "*/fixtures/*",
+    "*/node_modules/*",
+    "*/vendor/*",
+    "*/dist/*",
+    "*/.git/*",
+    "*.pb.go",
+    "*_gen.go",
+    "*.generated.go",
+    "*/hertz_gen/*",
+    "*/kitex_gen/*",
+];
+
+pub fn scan_with(
+    binary: &Path,
+    rule_dirs: &[PathBuf],
+    root: &Path,
+    opts: &ScanOptions,
+) -> Result<OpgrepReport, OpenGrepError> {
     let mut cmd = Command::new(binary);
     cmd.arg("scan").arg("--json").arg("--quiet");
     for dir in rule_dirs {
         cmd.arg("--config").arg(dir);
+    }
+    for ex in &opts.excludes {
+        cmd.arg(format!("--exclude={ex}"));
+    }
+    for inc in &opts.includes {
+        cmd.arg(format!("--include={inc}"));
     }
     cmd.arg("--").arg(root);
     let out = cmd.output().map_err(OpenGrepError::Io)?;

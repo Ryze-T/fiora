@@ -237,9 +237,83 @@ pub(crate) fn cmd_scan(root: &Path) -> Result<(), String> {
         }
         Some(bin) => {
             let cache = base.join("cache").join("rules");
-            let rule_dirs = registry.config_dirs(&cache).map_err(|e| e.to_string())?;
-            let report =
-                opengrep::scan(&bin, &rule_dirs, &root).map_err(|e| format!("opengrep: {e}"))?;
+            let (pattern_dirs, taint_dirs) = registry
+                .config_dirs_split(&cache)
+                .map_err(|e| e.to_string())?;
+            // 非生产代码（测试 / 生成 / vendor）不进扫描：规则通道的 recall 门禁是针对
+            // 语料的，语料里没有这些；判定层本来也会跳过它们。
+            let excludes: Vec<String> = fiora_scanner::NON_PRODUCTION_EXCLUDES
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            // 信标：taint 规则的 source/sink 当 pattern 跑一遍（秒级），命中的文件进第二遍。
+            // 没有它，`idor-request-id-no-check` 这类 sink 不被 floor-* 覆盖的 taint 规则
+            // 会在两遍扫下丢掉唯一命中（语料 idor-go-object 实测）。
+            let beacon_dir = cache.join("beacon");
+            let _ = std::fs::remove_dir_all(&beacon_dir);
+            if let Some(rule) = registry.taint_beacon_rule() {
+                std::fs::create_dir_all(&beacon_dir).map_err(|e| e.to_string())?;
+                std::fs::write(beacon_dir.join("beacon.yaml"), rule).map_err(|e| e.to_string())?;
+            }
+            // 第一遍：pattern 规则全仓（秒级）
+            let mut report = fiora_scanner::scan_with(
+                &bin,
+                &pattern_dirs,
+                &root,
+                &fiora_scanner::ScanOptions {
+                    excludes: excludes.clone(),
+                    includes: vec![],
+                },
+            )
+            .map_err(|e| format!("opengrep: {e}"))?;
+            // 信标命中只用来圈定第二遍的范围，不是候选
+            if beacon_dir.exists() {
+                let beacon = fiora_scanner::scan_with(
+                    &bin,
+                    std::slice::from_ref(&beacon_dir),
+                    &root,
+                    &fiora_scanner::ScanOptions {
+                        excludes: excludes.clone(),
+                        includes: vec![],
+                    },
+                )
+                .map_err(|e| format!("opengrep (beacon): {e}"))?;
+                report.results.extend(beacon.results);
+                report.errors.extend(beacon.errors);
+            }
+            // 第二遍：taint 规则只跑「第一遍命中过的文件」。taint 的 source/sink 都是
+            // pattern 规则的子集（floor-* 覆盖了同一批 sink），第一遍没命中的文件
+            // 不可能有 taint 流。真实仓库实测这一步把 taint 的扫描面从 8.5k 降到几百。
+            if !taint_dirs.is_empty() {
+                // `--include` 的 glob 相对 root；results[].path 是绝对路径，先转相对
+                let root_str = root.to_string_lossy().to_string();
+                // 先用全部命中（含信标）圈定范围，再把信标命中从候选里剔掉
+                let touched: std::collections::BTreeSet<String> = report
+                    .results
+                    .iter()
+                    .map(|r| {
+                        let rel = r.path.strip_prefix(&root_str).unwrap_or(&r.path);
+                        rel.trim_start_matches('/').to_string()
+                    })
+                    .collect();
+                report
+                    .results
+                    .retain(|r| !r.check_id.contains("taint-beacon"));
+                if !touched.is_empty() {
+                    let taint_report = fiora_scanner::scan_with(
+                        &bin,
+                        &taint_dirs,
+                        &root,
+                        &fiora_scanner::ScanOptions {
+                            excludes,
+                            includes: touched.into_iter().collect(),
+                        },
+                    )
+                    .map_err(|e| format!("opengrep (taint pass): {e}"))?;
+                    report.results.extend(taint_report.results);
+                    report.errors.extend(taint_report.errors);
+                }
+            }
             let warned = report.warn_errors();
             if warned > 0 {
                 println!(

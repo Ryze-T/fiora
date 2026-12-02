@@ -24,8 +24,8 @@ pub use compose::{
 pub mod profiling;
 pub use pi::{parse_event_stream, PiError, PiOutcome, PiRequest, PiRunner, ThinkingLevel};
 pub use pipeline::{
-    batch_by_call_graph, is_test_file, load_info_md, noisy_rules, process_pending, PipelineError,
-    ProcessConfig, ProcessSummary, RunContext,
+    batch_by_call_graph, is_test_file, load_info_md, noisy_rules, noisy_rules_this_run,
+    process_pending, snippet_shape, PipelineError, ProcessConfig, ProcessSummary, RunContext,
 };
 pub use profiling::{parse_proj_profile, render_hunt_memo, run_proj_profile, ProjProfile};
 pub use prompts::{json_repair_prompt, load_or_default, SEMANTIC_EXPLORE_BUILTIN};

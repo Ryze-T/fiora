@@ -183,6 +183,137 @@ impl RuleRegistry {
     /// 不互相覆盖，原样全落等于「覆盖」承诺落空）。落盘前清空本级目录，
     /// 且一律经 `render_yaml` 转 ASCII（引擎按默认 codec 读配置，非 ASCII
     /// 字节会让整次扫描静默失败），转码只把非 ASCII 写成 `\uXXXX` 转义。
+    /// 把规则文件按「是否含 taint 规则」分到两个目录：`pattern/` 与 `taint/`。
+    ///
+    /// 两遍扫的基础：pattern 规则秒级全仓扫；taint 规则只对**同时命中 source 与 sink**
+    /// 的文件跑。真实仓库实测 4 条 JS taint 规则在 8.5k 文件上占扫描时间大半
+    /// （13 分钟 / 55 CPU 分钟），而绝大多数文件根本没有 taint source。
+    pub fn config_dirs_split(
+        &self,
+        cache_dir: &Path,
+    ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), RuleError> {
+        let all = self.config_dirs(cache_dir)?;
+        let mut pattern = Vec::new();
+        let mut taint = Vec::new();
+        for dir in all {
+            let taint_dir = dir.with_file_name(format!(
+                "{}-taint",
+                dir.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            let _ = fs::remove_dir_all(&taint_dir);
+            let mut any_taint = false;
+            // 规则文件可能嵌套（用户级 `user/builtin/*.yaml`）：递归找，保持相对路径。
+            // 第一版只看顶层，taint.yaml 在子目录里没被搬走，第二遍扫拿到空目录 →
+            // opengrep 零规则零结果，看起来像「没有 taint 流」。
+            let mut stack = vec![dir.clone()];
+            while let Some(d) = stack.pop() {
+                for entry in fs::read_dir(&d)? {
+                    let path = entry?.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                        continue;
+                    }
+                    if path.extension().and_then(|e| e.to_str()) != Some("yaml") {
+                        continue;
+                    }
+                    let text = fs::read_to_string(&path)?;
+                    // 物化后的文件是 JSON 编码的 YAML（render_yaml），key 写作 `"mode":"taint"`
+                    if text.contains("mode: taint") || text.contains("\"mode\":\"taint\"") {
+                        let rel = path.strip_prefix(&dir).unwrap_or(&path).to_path_buf();
+                        let dest = taint_dir.join(rel);
+                        if let Some(parent) = dest.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::rename(&path, dest)?;
+                        any_taint = true;
+                    }
+                }
+            }
+            if any_taint {
+                taint.push(taint_dir);
+            }
+            pattern.push(dir);
+        }
+        Ok((pattern, taint))
+    }
+
+    /// 从 taint 规则的 source / sink 模式生成一条「信标」pattern 规则：
+    /// 命中信标的文件 = 可能存在 taint 流的文件。两遍扫的第二遍只跑这些文件。
+    ///
+    /// 为什么需要：第一遍（pattern 规则）命中的文件不等于「有 taint 流」的文件——
+    /// `idor-request-id-no-check` 是 taint 规则，它的 sink（`$DB.Get($X)`）没有任何
+    /// floor-* pattern 规则覆盖，语料 idor-go-object 因此在两遍扫下丢了唯一命中。
+    /// 信标把 taint 规则自己的 source/sink 当 pattern 跑一遍（秒级），补上这个缺口。
+    pub fn taint_beacon_rule(&self) -> Option<String> {
+        // 按语言分组：Java 的 `new ProcessBuilder(...)` 放进 Go 规则里会解析失败
+        let mut by_lang: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for (_, _, text) in &self.files {
+            if !text.contains("mode: taint") {
+                continue;
+            }
+            for doc in serde_yaml::Deserializer::from_str(text) {
+                let Ok(v) = serde_yaml::Value::deserialize(doc) else {
+                    continue;
+                };
+                let Some(rules) = v.get("rules").and_then(|r| r.as_sequence()) else {
+                    continue;
+                };
+                for r in rules {
+                    if r.get("mode").and_then(|m| m.as_str()) != Some("taint") {
+                        continue;
+                    }
+                    let langs: Vec<String> = r
+                        .get("languages")
+                        .and_then(|l| l.as_sequence())
+                        .map(|l| {
+                            l.iter()
+                                .filter_map(|x| x.as_str())
+                                .filter(|x| *x != "kotlin")
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut patterns: Vec<String> = Vec::new();
+                    for key in ["pattern-sources", "pattern-sinks"] {
+                        if let Some(items) = r.get(key).and_then(|k| k.as_sequence()) {
+                            for it in items {
+                                collect_patterns(it, &mut patterns);
+                            }
+                        }
+                    }
+                    for lang in langs {
+                        by_lang
+                            .entry(lang)
+                            .or_default()
+                            .extend(patterns.iter().cloned());
+                    }
+                }
+            }
+        }
+        if by_lang.is_empty() {
+            return None;
+        }
+        let mut out = String::from("rules:\n");
+        for (lang, mut patterns) in by_lang {
+            patterns.sort();
+            patterns.dedup();
+            let pats: Vec<String> = patterns
+                .iter()
+                .map(|p| {
+                    format!(
+                        "    - pattern: {}",
+                        serde_yaml::to_string(p).unwrap_or_default().trim()
+                    )
+                })
+                .collect();
+            out.push_str(&format!(
+                "  - id: taint-beacon-{lang}\n    languages: [{lang}]\n    message: \"taint source/sink present\"\n    severity: INFO\n    pattern-either:\n{}\n",
+                pats.join("\n")
+            ));
+        }
+        Some(out)
+    }
+
     pub fn config_dirs(&self, cache_dir: &Path) -> Result<Vec<PathBuf>, RuleError> {
         let mut dirs = Vec::new();
         for source in [RuleSource::Builtin, RuleSource::User, RuleSource::Project] {
@@ -223,6 +354,22 @@ impl RuleRegistry {
 /// rule document, serialize it as JSON, then escape every non-ASCII scalar char.
 /// Strings, numbers, booleans, nesting and unknown rule fields all survive; only
 /// comments (irrelevant to the engine) are dropped.
+/// 递归收集 taint 规则里的 `pattern:` 叶子（可能嵌在 `patterns:` / `pattern-either:` 下）。
+fn collect_patterns(v: &serde_yaml::Value, out: &mut Vec<String>) {
+    match v {
+        serde_yaml::Value::Mapping(m) => {
+            if let Some(serde_yaml::Value::String(p)) = m.get("pattern") {
+                out.push(p.clone());
+            }
+            for (_, child) in m {
+                collect_patterns(child, out);
+            }
+        }
+        serde_yaml::Value::Sequence(s) => s.iter().for_each(|c| collect_patterns(c, out)),
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 fn ascii_safe_yaml(text: &str) -> Option<String> {
     render_yaml(text, &|_| true)

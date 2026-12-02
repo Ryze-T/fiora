@@ -18,6 +18,7 @@ pub mod surface;
 pub mod tech;
 
 pub use normalize::{normalize, parse_json, OpgrepReport};
+pub use opengrep::{scan_with, ScanOptions, NON_PRODUCTION_EXCLUDES};
 pub use rules::{sync_builtin_copies, BuiltinSync, LoadedRule, RuleRegistry, RuleSource};
 pub use surface::{enumerate as enumerate_surface, EntryKind, SurfaceEntry};
 pub use tech::{detect as detect_tech, TechReport};

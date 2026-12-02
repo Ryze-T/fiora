@@ -1125,3 +1125,61 @@ fn batching_fills_to_capacity_when_files_have_no_callees() {
     );
     assert!(batches.iter().all(|b| b.len() == 5 || b.len() == 2));
 }
+
+#[test]
+fn a_rule_that_dominates_this_run_is_noisy_even_without_history() {
+    // 真实仓库实测：sqli-js-template 占候选 42%，第一次跑没有历史 FP 率可查。
+    // 单规则命中 > 20% 直接标噪音，这次 run 就降 P2。
+    use fiora_processor::noisy_rules_this_run;
+    let mut work: Vec<(String, Vec<fiora_core::Candidate>)> = Vec::new();
+    for i in 0..5 {
+        work.push((
+            format!("a{i}.ts"),
+            vec![candidate("floor-ssrf-node", &format!("a{i}.ts"), 1)],
+        ));
+    }
+    for i in 0..45 {
+        work.push((
+            format!("b{i}.ts"),
+            vec![candidate("sqli-js-template", &format!("b{i}.ts"), 1)],
+        ));
+    }
+    let noisy = noisy_rules_this_run(&work);
+    assert!(noisy.contains_key("sqli-js-template"), "{noisy:?}");
+    assert!(
+        !noisy.contains_key("floor-ssrf-node"),
+        "10% is under the 20% line"
+    );
+    // 恰好 20% 不算（严格大于）
+    let mut edge: Vec<(String, Vec<fiora_core::Candidate>)> = Vec::new();
+    for i in 0..20 {
+        edge.push((
+            format!("e{i}"),
+            vec![
+                candidate("r-a", &format!("e{i}"), 1),
+                candidate("r-b", &format!("e{i}"), 2),
+                candidate("r-c", &format!("e{i}"), 3),
+                candidate("r-d", &format!("e{i}"), 4),
+                candidate("r-e", &format!("e{i}"), 5),
+            ],
+        ));
+    }
+    assert!(noisy_rules_this_run(&edge).is_empty());
+}
+
+#[test]
+fn same_shape_candidates_collapse_into_one_line() {
+    use fiora_processor::snippet_shape;
+    assert_eq!(
+        snippet_shape("fetch(req.query.url)"),
+        snippet_shape("fetch(req.query.target)")
+    );
+    assert_ne!(
+        snippet_shape("fetch(req.query.url)"),
+        snippet_shape("exec(req.query.cmd)")
+    );
+    assert_eq!(
+        snippet_shape("db.query(`SELECT ${x}`)"),
+        snippet_shape("db.query(`SELECT ${y}`)")
+    );
+}

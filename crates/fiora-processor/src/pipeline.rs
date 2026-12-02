@@ -457,10 +457,16 @@ fn revalidate_all(
     cost: &mut Cost,
 ) -> Result<usize, PipelineError> {
     let mut count = 0;
+    // 同 (file, sink) 只复核一次：真实仓库实测 shared-computer-access.mjs 的两条 HIGH
+    // 是同根因（同一函数的两个落点），各开一个复核会话是重复花钱。
+    let mut seen_sinks: std::collections::HashSet<(String, String)> = Default::default();
     for fid in ledger.list_finding_ids().map_err(PipelineError::Io)? {
         let Some(f) = ledger.load_finding(&fid).map_err(PipelineError::Io)? else {
             continue;
         };
+        if !seen_sinks.insert((f.file.clone(), f.sink_symbol.clone())) {
+            continue;
+        }
         // TP 只复核 HIGH+（成本闸）；uncertain **不论严重度**都复核——
         // uncertain 的含义是「证据不够」，复核正是补证据的那一步。真实仓库实测：
         // H2 IDOR 被判成 MEDIUM uncertain 后没人复核，就这样漏掉。
@@ -610,8 +616,12 @@ fn run_triage(
             }
         }
     }
-    // 噪音规则降级：历史 FP 率 > 80% 的规则，候选一律 P2（便宜模型批次）
-    let noisy = noisy_rules(ledger, 5);
+    // 噪音规则降级，两个来源合并：
+    //   ① 历史 FP 率 > 80%（跨 run 累积，第一次跑没有历史）
+    //   ② **本次**单规则命中 > 候选总数 20%：一条规则吃掉五分之一预算，几乎一定是写宽了
+    //      （真实仓库实测 sqli-js-template 占 42%）。第一次跑就能拦住。
+    let mut noisy = noisy_rules(ledger, 5);
+    noisy.extend(noisy_rules_this_run(work));
     if !noisy.is_empty() {
         for (rel, cands) in work {
             let _ = rel;
@@ -622,7 +632,7 @@ fn run_triage(
             }
         }
         eprintln!(
-            "triage: {} 条噪音规则（历史 FP 率 >80%）的候选降为 P2",
+            "triage: {} 条噪音规则（历史 FP 率 >80% 或本次命中 >20%）的候选降为 P2",
             noisy.len()
         );
     }
@@ -752,6 +762,30 @@ fn heuristic_priority(c: &fiora_core::Candidate) -> String {
 /// 真实仓库实测：`floor-headerinjection-go` / `floor-pathtraversal-*` 在 Go 上
 /// 几乎全是误报（常量 Accept 头、本地日志），372 FP 对 48 TP。FP 率 > 80% 且样本 ≥ 5
 /// 的规则标为噪音：triage 时它的候选直接排到 P2（便宜模型批次），不再抢 P0/P1。
+/// 本次单规则命中 > 候选总数 20%：一条规则吃掉五分之一预算，几乎一定是写宽了
+/// （真实仓库实测 sqli-js-template 占 42%）。不需要历史，第一次跑就能拦住。
+pub fn noisy_rules_this_run(
+    work: &[(String, Vec<fiora_core::Candidate>)],
+) -> std::collections::HashMap<String, f64> {
+    let total: usize = work.iter().map(|(_, c)| c.len()).sum();
+    let mut out = std::collections::HashMap::new();
+    if total == 0 {
+        return out;
+    }
+    let mut per_rule: HashMap<&str, usize> = HashMap::new();
+    for (_, cands) in work {
+        for c in cands {
+            *per_rule.entry(c.slug.as_str()).or_default() += 1;
+        }
+    }
+    for (slug, n) in per_rule {
+        if n * 5 > total {
+            out.insert(slug.to_string(), n as f64 / total as f64);
+        }
+    }
+    out
+}
+
 pub fn noisy_rules(ledger: &Ledger, min_samples: usize) -> std::collections::HashMap<String, f64> {
     let mut stats: HashMap<String, (usize, usize)> = HashMap::new(); // (fp, total)
     if let Ok(ids) = ledger.list_finding_ids() {
@@ -784,6 +818,32 @@ fn extract_json_array(text: &str) -> &str {
 }
 
 /// Render the batch context: candidates + pre-assembled evidence per file.
+/// snippet 的「形状」：去掉标识符和字面量，只留结构。同一规则在同一文件里
+/// 命中多处时 snippet 只差变量名，形状相同。
+pub fn snippet_shape(snippet: &str) -> String {
+    // 被调函数名（第一个标识符）保留：`fetch(req.query.url)` 和 `exec(req.query.cmd)`
+    // 形状不能一样，方法名本身就是信号。只抽象参数里的标识符。
+    let trimmed = snippet.trim_start();
+    let head_end = trimmed
+        .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+        .unwrap_or(trimmed.len());
+    let (head, rest) = trimmed.split_at(head_end);
+    let mut out = String::from(head);
+    let mut prev_ident = false;
+    for ch in rest.chars() {
+        let is_ident = ch.is_alphanumeric() || ch == '_';
+        if is_ident {
+            if !prev_ident {
+                out.push('X');
+            }
+        } else if !ch.is_whitespace() {
+            out.push(ch);
+        }
+        prev_ident = is_ident;
+    }
+    out
+}
+
 fn render_batch(
     ledger: &Ledger,
     batch: &[(String, Vec<fiora_core::Candidate>)],
@@ -791,21 +851,49 @@ fn render_batch(
     let mut out = String::new();
     for (rel, cands) in batch {
         out.push_str(&format!("\n### File: {rel}\n"));
+        // 同文件内「同规则 + 同形状」的候选合并成一行：真实仓库实测一个文件里
+        // 同一条 floor-* 规则命中 5-10 处，snippet 只差一个变量名，逐条列出来
+        // 既费 token 又让模型重复判同一件事。合并后一行列出全部 id，模型判一次。
+        let mut groups: Vec<(String, String, Vec<&fiora_core::Candidate>)> = Vec::new();
         for c in cands {
-            out.push_str(&format!(
-                "- candidate id={} slug={} line={} snippet: {}\n",
-                c.id,
-                c.slug,
-                c.line,
-                c.snippet.chars().take(200).collect::<String>()
-            ));
-            if let Some(note) = &c.note {
+            let shape = snippet_shape(&c.snippet);
+            match groups
+                .iter_mut()
+                .find(|(s, sh, _)| *s == c.slug && *sh == shape)
+            {
+                Some((_, _, list)) => list.push(c),
+                None => groups.push((c.slug.clone(), shape, vec![c])),
+            }
+        }
+        for (slug, _, list) in groups {
+            let first = list[0];
+            let ids: Vec<&str> = list.iter().map(|c| c.id.as_str()).collect();
+            let lines: Vec<u32> = list.iter().map(|c| c.line).collect();
+            if list.len() == 1 {
+                out.push_str(&format!(
+                    "- candidate id={} slug={} line={} snippet: {}\n",
+                    first.id,
+                    first.slug,
+                    first.line,
+                    first.snippet.chars().take(200).collect::<String>()
+                ));
+            } else {
+                out.push_str(&format!(
+                    "- candidate ids=[{}] slug={} lines={:?} ({} same-shape hits, judge once) snippet: {}\n",
+                    ids.join(","),
+                    slug,
+                    lines,
+                    list.len(),
+                    first.snippet.chars().take(200).collect::<String>()
+                ));
+            }
+            if let Some(note) = &first.note {
                 out.push_str(&format!(
                     "  note: {}\n",
                     note.chars().take(300).collect::<String>()
                 ));
             }
-            if let Some(eid) = &c.evidence_id {
+            if let Some(eid) = &first.evidence_id {
                 if let Some(ev) = ledger.load_evidence(eid).map_err(PipelineError::Io)? {
                     out.push_str(&format!(
                         "  evidence[{}]: grade={:?} entries={} sources={} chain={}\n",

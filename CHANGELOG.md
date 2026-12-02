@@ -140,6 +140,43 @@ staged 写不过 neverFromCloud），理由都成立。compose 7 条假设全部
 第二条把真实模块抽出来跑：`'[ ' + ' '*15 + 'assigned BY USER …]'` 保留括号，
 任意 1 个数字亦绕过；10 个空格被 defuse。
 
+### Changed（大仓库减负：扫描与判定成本）
+
+OpenMausBot（7788 源文件 TS 单体）实测驱动。目标：把扫描时间和判定成本降一个量级，
+不动判定质量。
+
+**扫描前减负**
+- **非生产代码不进扫描**（`NON_PRODUCTION_EXCLUDES` → opengrep `--exclude`）：测试 /
+  生成代码 / vendor / dist。此前只在判定时跳过，扫描仍要扫它们；
+- **taint 规则两遍扫**（`config_dirs_split` + `taint_beacon_rule`）：pattern 规则全仓
+  秒级扫；taint 规则只跑「第一遍命中过的文件 ∪ 信标命中的文件」。信标 = taint 规则
+  自己的 source/sink 当 pattern 跑一遍（按语言分组，Java 模式放进 Go 规则会解析失败）。
+  没有信标，`idor-request-id-no-check` 这类 sink 不被 floor-* 覆盖的 taint 规则会丢掉
+  唯一命中（语料 idor-go-object 实测，规则门禁 35 → 34）；
+- **opengrep per-file 超时落账**（上一批已做）：7 个文件规则没跑完，进 `scan-gaps.json`。
+
+**判定前减负**
+- **单规则命中 > 20% 自动标噪音**（`noisy_rules_this_run`）：不需要历史 FP 率，第一次跑
+  就能拦住写宽了的规则（sqli-js-template 占 42% 那种）。与历史 FP 率 > 80% 合并生效；
+- **同文件同形状候选合并一行**（`snippet_shape`）：同规则、snippet 只差变量名的候选
+  合成一行列出全部 id，模型判一次。被调函数名保留在形状里
+  （`fetch(req.query.url)` 和 `exec(req.query.cmd)` 不合并）；
+- **同 (file, sink) 只复核一次**：同根因的两个落点不再各开一个复核会话。
+
+**实测（OpenMausBot）**
+
+| | 之前 | 现在 |
+|---|---|---|
+| dry-run 总耗时 | 13 min | **9 min 50 s**（含 init + surface） |
+| 纯扫描 | 13 min | **6 min 13 s** |
+| 规则候选 | 7048 | **2571** |
+| 跟踪文件 | 2246 | **777** |
+| 判定批次 | 661 → 576（分批 bug） | **138** |
+
+判定批次从 576 降到 138，按每批 6.5 万 token 算，全量判定约 900 万 → 不到 200 万。
+
+**未修**：taint 规则在 TS 大仓上的单文件成本仍高（7 个文件超时）。改 taint 规则要重新验证召回。
+
 ## [0.3.0] — 2026-11-30
 
 ### Added（判定输出的结构化约束）
