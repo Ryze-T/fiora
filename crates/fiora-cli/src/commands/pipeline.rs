@@ -263,6 +263,7 @@ pub(crate) fn cmd_scan(root: &Path) -> Result<(), String> {
                 &fiora_scanner::ScanOptions {
                     excludes: excludes.clone(),
                     includes: vec![],
+                    serial: false,
                 },
             )
             .map_err(|e| format!("opengrep: {e}"))?;
@@ -275,6 +276,7 @@ pub(crate) fn cmd_scan(root: &Path) -> Result<(), String> {
                     &fiora_scanner::ScanOptions {
                         excludes: excludes.clone(),
                         includes: vec![],
+                        serial: false,
                     },
                 )
                 .map_err(|e| format!("opengrep (beacon): {e}"))?;
@@ -307,6 +309,7 @@ pub(crate) fn cmd_scan(root: &Path) -> Result<(), String> {
                         &fiora_scanner::ScanOptions {
                             excludes,
                             includes: touched.into_iter().collect(),
+                            serial: false,
                         },
                     )
                     .map_err(|e| format!("opengrep (taint pass): {e}"))?;
@@ -345,7 +348,51 @@ pub(crate) fn cmd_scan(root: &Path) -> Result<(), String> {
             // 超时文件 = 规则没跑完 = 覆盖缺口。此前被静默吞掉（真实仓库实测 116 个文件），
             // 报告里它们和扫过的文件看起来一样。现在显式落账：每个超时文件一条
             // 「scan incomplete」记录，并写进 surface.json 旁的 scan-gaps.json 供报告覆盖率引用。
-            let timed_out = report.timed_out_files();
+            let mut timed_out = report.timed_out_files();
+            // 超时是并行负载下的墙钟问题：单独跑这些文件没有一个超时（真实仓库实测）。
+            // 主扫描结束后对超时文件**串行**重试一遍（-j 1），救回来的从缺口里去掉。
+            if !timed_out.is_empty() {
+                let root_str = root.to_string_lossy().to_string();
+                let rels: Vec<String> = timed_out
+                    .iter()
+                    .map(|p| {
+                        let rel = p.strip_prefix(&root_str).unwrap_or(p);
+                        rel.trim_start_matches('/').to_string()
+                    })
+                    .collect();
+                let retry = fiora_scanner::scan_with(
+                    &bin,
+                    &pattern_dirs,
+                    &root,
+                    &fiora_scanner::ScanOptions {
+                        excludes: vec![],
+                        includes: rels.clone(),
+                        serial: true,
+                    },
+                );
+                let mut rescued: Vec<String> = Vec::new();
+                if let Ok(r) = retry {
+                    let still: Vec<String> = r.timed_out_files();
+                    report.results.extend(r.results);
+                    report.errors.extend(r.errors);
+                    rescued = rels
+                        .iter()
+                        .filter(|rel| !still.iter().any(|p| p.ends_with(rel.as_str())))
+                        .cloned()
+                        .collect();
+                }
+                if !rescued.is_empty() {
+                    eprintln!(
+                        "opengrep: {} file(s) rescued by serial retry",
+                        rescued.len()
+                    );
+                    timed_out.retain(|p| {
+                        let rel = p.strip_prefix(&root_str).unwrap_or(p);
+                        let rel = rel.trim_start_matches('/');
+                        !rescued.iter().any(|r| r == rel)
+                    });
+                }
+            }
             if !timed_out.is_empty() {
                 let root_str = root.to_string_lossy().to_string();
                 let gaps: Vec<String> = timed_out

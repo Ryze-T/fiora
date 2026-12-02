@@ -86,6 +86,8 @@ pub struct ScanOptions {
     /// 只扫这些 glob（`--include`）。用于「两遍扫」：先用 pattern 规则全仓扫，
     /// 再只对同时命中 source 与 sink 的文件跑 taint。
     pub includes: Vec<String>,
+    /// `-j 1`：串行重试超时文件时用，避开并行负载下的墙钟超时。
+    pub serial: bool,
 }
 
 /// 非生产代码的排除 glob。与 `fiora_processor::is_test_file` 同口径，但这里是
@@ -133,6 +135,14 @@ pub fn scan_with(
     }
     for inc in &opts.includes {
         cmd.arg(format!("--include={inc}"));
+    }
+    // opengrep 默认 5s/文件（全部规则共用）。超时 = 规则没跑完 = 覆盖缺口，但把超时
+    // 放大（`--dynamic-timeout` 默认 20 倍）会让慢文件变成 100s+ 的挂起——实测 21 CPU 分钟
+    // 零产出。正确的杠杆是**收窄规则**（已做：去掉 process.env source 与裸 exec sink），
+    // 超时只小幅上调到 8s 给并行负载留余量。
+    cmd.arg("--timeout=8");
+    if opts.serial {
+        cmd.arg("-j").arg("1");
     }
     cmd.arg("--").arg(root);
     let out = cmd.output().map_err(OpenGrepError::Io)?;

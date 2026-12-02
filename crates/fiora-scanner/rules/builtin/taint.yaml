@@ -282,20 +282,25 @@ rules:
   message: "污点流：用户输入经中转变量流入命令执行（函数内链路）"
   severity: ERROR
   mode: taint
+  # 成本：`process.env[...]` 在 TS 大仓里每个文件几十处、裸 `exec(...)` 匹配每个
+  # 正则 .exec( 调用，source × sink 的污点对数量爆炸——4 条 JS taint 规则在
+  # 1000+ 行的文件上各 ~2s，叠加超过 opengrep 默认 5s/文件的超时（真实仓库 7 个文件
+  # 规则没跑完）。env 是配置不是用户输入（judge.md 本来就这么要求），裸 exec 不是
+  # child_process。去掉这两类后规则更准也更快。
   pattern-sources:
     - pattern: req.query[...]
     - pattern: req.body[...]
     - pattern: req.params[...]
     - pattern: request.query[...]
     - pattern: request.body[...]
-    - pattern: process.env[...]
     - pattern: process.argv[...]
   pattern-sinks:
     - pattern: child_process.exec(...)
     - pattern: child_process.execSync(...)
-    - pattern: child_process.spawn(...)
-    - pattern: exec(...)
+    - pattern: $CP.exec(...)
+    - pattern: $CP.execSync(...)
     - pattern: execSync(...)
+    - pattern: execFileSync(...)
   pattern-sanitizers:
     - pattern: parseInt(...)
     - pattern: Number(...)
@@ -307,6 +312,8 @@ rules:
   message: "污点流：用户输入经中转变量流入 eval/动态代码（函数内链路）"
   severity: ERROR
   mode: taint
+  # 去掉 `setTimeout(...)`：它只在第一个参数是字符串时才是 eval，而用户可控的
+  # setTimeout 几乎都是延迟毫秒数——这条 sink 只产生误报和污点对。
   pattern-sources:
     - pattern: req.query[...]
     - pattern: req.body[...]
@@ -314,7 +321,8 @@ rules:
   pattern-sinks:
     - pattern: eval(...)
     - pattern: new Function(...)
-    - pattern: setTimeout(...)
+    - pattern: $VM.runInNewContext(...)
+    - pattern: $VM.runInContext(...)
   metadata:
     category: rce
 
