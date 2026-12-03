@@ -226,6 +226,20 @@ not yet closed"，fiora 独立找到并给出了完整的三要素链和 curl Po
 缓解方向（未做）：对 HIGH 候选做两次独立判定取并集，或把上次的 TP 作为「已知」喂进
 INFO.md 让判定层带着假设去看。
 
+### Changed（降低「候选在、判错了」类遗漏）
+
+针对第三次全量跑漏掉 `escapeNotes` 填充绕过（已 trigger-proven，第二次跑被判成
+「FP + HIGH：是防御函数非 sink」）。
+
+- **HIGH/CRITICAL severity 的 FP 也复核**：模型自己标了高危却说不是漏洞，这是自相矛盾
+  的结论。此前只复核 TP+HIGH 和 uncertain，FP 直接落账。这种矛盾结论本来就少，成本可忽略；
+- **复核提示改成双向对抗**：TP → 继续找理由 KILL；FP+HIGH → 专门问「守卫能不能绕」——
+  是不是只是名字像守卫（`escape*` / `sanitize*` / `validate*` / `sharedPath`）、能不能用
+  padding / 编码 / 平台归一化（Win32 尾随点空格、大小写折叠、Unicode）绕过、守卫是否在
+  每条路径上都在 sink 之前、「常量」是不是真的常量。每项反驳必须带 `file:line`，
+  没有行号引用的不算；
+- `--dry-run` 的复核数与 `process_pending` 同口径（HIGH+ 不论结论，同 (file, sink) 只算一次）。
+
 ## [0.3.0] — 2026-11-30
 
 ### Added（判定输出的结构化约束）

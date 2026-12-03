@@ -470,12 +470,18 @@ fn revalidate_all(
         // TP 只复核 HIGH+（成本闸）；uncertain **不论严重度**都复核——
         // uncertain 的含义是「证据不够」，复核正是补证据的那一步。真实仓库实测：
         // H2 IDOR 被判成 MEDIUM uncertain 后没人复核，就这样漏掉。
+        // FP 但 severity 是 HIGH/CRITICAL 的也复核：模型自己标了高危却说不是漏洞，
+        // 这是自相矛盾的结论。真实仓库实测 `escapeNotes` 填充绕过（已 trigger-proven）
+        // 第二次跑被判成「FP + HIGH：是防御函数非 sink」——守卫函数被当成守卫本身，
+        // 没人问「守卫能不能绕」。这种矛盾结论本来就少，复核成本可忽略。
+        let high = matches!(
+            f.severity,
+            fiora_core::Severity::Critical | fiora_core::Severity::High
+        );
         let needs = match f.verdict.as_ref().map(|v| v.conclusion) {
             Some(fiora_core::VerdictConclusion::Uncertain) => true,
-            Some(fiora_core::VerdictConclusion::TruePositive) => matches!(
-                f.severity,
-                fiora_core::Severity::Critical | fiora_core::Severity::High
-            ),
+            Some(fiora_core::VerdictConclusion::TruePositive) => high,
+            Some(fiora_core::VerdictConclusion::FalsePositive) => high,
             _ => false,
         };
         if !needs {

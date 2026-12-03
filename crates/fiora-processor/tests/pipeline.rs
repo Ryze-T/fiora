@@ -29,7 +29,7 @@ fn smart_fake_pi(dir: &TempDir) -> PathBuf {
         r#"#!/usr/bin/env python3
 import sys, json
 prompt = sys.argv[-1] if len(sys.argv) > 1 else ""
-if "KILL it" in prompt:
+if "EITHER direction" in prompt:
     payload = json.loads({reval})
 elif "evidence-backed code audit" in prompt:
     payload = json.loads({judge})
@@ -1253,4 +1253,98 @@ print("\n".join(json.dumps(e) for e in ev))
     );
     let b = ledger.load_file("api/b.go").unwrap().unwrap();
     assert_eq!(b.status, FileStatus::Analyzed, "the next batch still ran");
+}
+
+#[test]
+fn revalidate_prompt_is_adversarial_in_both_directions() {
+    // 真实仓库实测：escapeNotes 填充绕过（已 trigger-proven）第二次跑被判成
+    // 「FP + HIGH：是防御函数非 sink」。复核提示必须专门针对「守卫能不能绕」发问，
+    // 而不是让模型再确认一遍「是不是 sink」。
+    use fiora_processor::prompts::revalidate_prompt;
+    let p = revalidate_prompt(r#"{"conclusion":"false-positive"}"#);
+    assert!(p.contains("REVIVE"), "must have an FP→recheck framing");
+    assert!(
+        p.contains("BYPASSED"),
+        "must ask whether the guard can be bypassed"
+    );
+    assert!(
+        p.contains("Win32"),
+        "must name platform-specific normalization"
+    );
+    assert!(p.contains("KILL"), "must keep the TP→disprove framing");
+    assert!(p.contains("file:line"), "every rebuttal must cite a line");
+}
+
+#[test]
+fn a_high_severity_false_positive_is_revalidated() {
+    // 真实仓库实测：escapeNotes 填充绕过（已 trigger-proven）第二次跑被判成
+    // 「FP + HIGH」。模型自己标了高危却说不是漏洞，这是自相矛盾的结论，必须复核。
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(root.join("api")).unwrap();
+    let ledger = Ledger::open(root.join(".fiora")).unwrap();
+    ledger.init_file("api/guard.go").unwrap();
+    ledger
+        .merge_candidates(
+            "api/guard.go",
+            vec![candidate("floor-ssrf-node", "api/guard.go", 171)],
+        )
+        .unwrap();
+    // judge says FP+HIGH; revalidation (adversarial, FP→recheck framing) revives it as TP
+    let judge = r#"{"findings":[{"slug":"floor-ssrf-node","category":"ssrf","title":"guard bypass","severity":"HIGH","file":"api/guard.go","line":171,"sink_symbol":"escapeNotes","enclosing_fn":"escapeNotes","description":"d","verdict":{"conclusion":"false-positive","confidence":"medium","reasoning":"防御函数非 sink","rebuttals":{"reachable":true,"notes":""}}}],"refusals":[]}"#;
+    let revived = r#"{"conclusion":"true-positive","confidence":"high","reasoning":"守卫可被 15 个空格绕过","rebuttals":{"protected_by_guard":false,"notes":"api/guard.go:171"}}"#;
+    let bin = dir.path().join("fake-pi");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import sys, json
+prompt = sys.argv[-1] if len(sys.argv) > 1 else ""
+if "EITHER direction" in prompt:
+    payload = json.loads({revived})
+elif "evidence-backed code audit" in prompt:
+    payload = json.loads({judge})
+else:
+    payload = []
+events = [
+  {{"type":"session","version":3,"id":"sess-9","timestamp":"t","cwd":"r"}},
+  {{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":json.dumps(payload)}}]}}}},
+  {{"type":"message_update","usage":{{"input":1000,"output":400,"cacheRead":0,"cacheWrite":0,"totalTokens":1400,"cost":{{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0.05}}}}}},
+  {{"type":"agent_settled","aborted":False}},
+]
+print("\n".join(json.dumps(e) for e in events))
+"#,
+        judge = serde_json::to_string(judge).unwrap(),
+        revived = serde_json::to_string(revived).unwrap(),
+    );
+    fs::write(&bin, script).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let runner = PiRunner::from_binary(bin);
+    let cfg = ProcessConfig {
+        batch_files: 5,
+        workers: 1,
+        revalidate: true,
+        ..Default::default()
+    };
+    let summary = process_pending(
+        &fiora_processor::RunContext {
+            runner: &runner,
+            root: &root,
+            ledger: &ledger,
+            run_id: "run-1",
+            prompts_dir: None,
+            tech_tags: &[],
+            info_md: "",
+            hunt_memo: None,
+        },
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(summary.revalidated, 1, "FP+HIGH must be revalidated");
+    let ids = ledger.list_finding_ids().unwrap();
+    let f = ledger.load_finding(&ids[0]).unwrap().unwrap();
+    assert_eq!(
+        f.verdict.as_ref().unwrap().conclusion,
+        fiora_core::VerdictConclusion::TruePositive,
+        "adversarial recheck revived it"
+    );
+    assert!(f.revalidated_at.is_some());
 }

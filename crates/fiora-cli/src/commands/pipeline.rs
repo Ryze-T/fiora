@@ -149,17 +149,22 @@ fn dry_run_estimate(
         Some(n) => uncovered.saturating_sub(n * super::explore::MODULES_PER_SESSION),
     };
     let findings = crate::support::findings(&ledger)?;
-    // 复核范围与 process_pending 同口径：TP 看 HIGH+，uncertain 不论严重度
-    let need_revalidate = findings
-        .iter()
-        .filter(|f| f.revalidated_at.is_none())
-        .filter(|f| {
-            matches!(
-                f.verdict.as_ref().map(|v| v.conclusion),
-                Some(fiora_core::VerdictConclusion::Uncertain)
-            ) || f.severity.rank() >= 4
-        })
-        .count();
+    // 复核范围与 process_pending 同口径：HIGH+ 不论结论（TP 和 FP 都复核，
+    // FP+HIGH 是自相矛盾的结论），uncertain 不论严重度；同 (file, sink) 只算一次
+    let need_revalidate = {
+        let mut sinks: std::collections::HashSet<(String, String)> = Default::default();
+        findings
+            .iter()
+            .filter(|f| f.revalidated_at.is_none())
+            .filter(|f| {
+                matches!(
+                    f.verdict.as_ref().map(|v| v.conclusion),
+                    Some(fiora_core::VerdictConclusion::Uncertain)
+                ) || f.severity.rank() >= 4
+            })
+            .filter(|f| sinks.insert((f.file.clone(), f.sink_symbol.clone())))
+            .count()
+    };
     let compose = if findings.len() >= 3 { 1 } else { 0 };
 
     println!("== dry run（零模型，不调任何会话）==");
@@ -173,7 +178,7 @@ fn dry_run_estimate(
             String::new()
         }
     );
-    println!("revalidate: {need_revalidate} 条高危发现待复核（每条 1 会话）");
+    println!("revalidate: {need_revalidate} 条高危/存疑发现待复核（每条 1 会话）");
     println!(
         "compose:  {compose} 个组合会话（观察 {} 条）",
         findings.len()
