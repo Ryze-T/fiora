@@ -52,32 +52,51 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: checksums
-        run: cd dist && shasum -a 256 *.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt
+      # 正文 = 安装说明 + 本版 CHANGELOG 段。此前 action 用固定模板覆盖 body，
+      # `gh release create` 先写好的发布说明被整段替换掉（v0.3.1 实测）。
+      - name: release notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VER="${TAG#v}"
+          {
+            cat <<'HDR'
+          单二进制静态链接，解压即用（系统依赖仅 Node.js ≥22.19，pi 运行时硬性要求）。
+
+          ```bash
+          curl -fsSL https://github.com/Ryze-T/fiora/releases/latest/download/fiora-<平台>.tar.gz | tar xz
+          export PATH="$PWD/fiora-<平台>:$PATH"
+          ```
+
+          | 包 | 平台 |
+          |---|---|
+          | fiora-macos-arm64 | macOS Apple Silicon |
+          | fiora-macos-x64 | macOS Intel |
+          | fiora-linux-x64 | Linux x86_64 (musl) |
+          | fiora-linux-arm64 | Linux arm64 (musl) |
+
+          校验：`shasum -a 256 -c --ignore-missing SHA256SUMS.txt`
+
+          ---
+
+          HDR
+            awk -v ver="## [$VER]" 'index($0, ver)==1{f=1; next} f && /^## \[/{exit} f' CHANGELOG.md
+          } > notes.md
+          test -s notes.md
 
       - uses: softprops/action-gh-release@v2
         with:
-          body: |
-            单二进制静态链接，解压即用（系统依赖仅 Node.js ≥22.19，pi 运行时硬性要求）。
-
-            ```bash
-            curl -fsSL https://github.com/Ryze-T/fiora/releases/latest/download/fiora-<平台>.tar.gz | tar xz
-            export PATH="$PWD/fiora-<平台>:$PATH"
-            ```
-
-            | 包 | 平台 |
-            |---|---|
-            | fiora-macos-arm64 | macOS Apple Silicon |
-            | fiora-macos-x64 | macOS Intel |
-            | fiora-linux-x64 | Linux x86_64 (musl) |
-            | fiora-linux-arm64 | Linux arm64 (musl) |
-
-            校验：`shasum -a 256 -c --ignore-missing SHA256SUMS.txt`
+          body_path: notes.md
           files: |
             dist/*.tar.gz
             dist/SHA256SUMS.txt

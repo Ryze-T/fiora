@@ -73,7 +73,8 @@ fiora init → fiora run（扫描 + 判定 + 报告）
 # 安装二进制（静态链接，解压即用；四平台见 Releases 页）
 curl -fsSL https://github.com/Ryze-T/fiora/releases/latest/download/fiora-macos-arm64.tar.gz | tar xz
 export PATH="$PWD/fiora-macos-arm64:$PATH"   # linux-x64 / linux-arm64 / macos-x64 同理
-# 或从源码：cargo build --release && export PATH="$PWD/target/release:$PATH"
+# 或从源码装到全局（~/.cargo/bin）：cargo install --path crates/fiora-cli
+# 或仅构建：cargo build --release && export PATH="$PWD/target/release:$PATH"
 # 私有 fork/镜像分发需鉴权下载，用法见 docs/USAGE.md「安装」
 
 cd <你的仓库>

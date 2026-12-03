@@ -42,7 +42,8 @@ Options:
 ```bash
 # 0. 安装（任选其一）
 curl -fsSL https://github.com/Ryze-T/fiora/releases/latest/download/fiora-macos-arm64.tar.gz | tar xz
-export PATH="$PWD/fiora-macos-arm64:$PATH"   # 预编译；或 cargo build --release 从源码
+export PATH="$PWD/fiora-macos-arm64:$PATH"   # 预编译
+# 或从源码装到全局：cargo install --path crates/fiora-cli（之后任意目录可直接 fiora）
 
 # 1. 一键初始化（自动创建配置/凭据/规则，自举 pi 与 opengrep 运行时）
 fiora init --root ./my-repo --model zai/glm-5.2 --api-key sk-xxx

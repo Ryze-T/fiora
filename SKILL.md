@@ -32,7 +32,9 @@ fiora（纯确定性引擎）
 curl -fsSL https://github.com/Ryze-T/fiora/releases/latest/download/fiora-linux-x64.tar.gz | tar xz
 export PATH="$PWD/fiora-linux-x64:$PATH"   # macos-arm64 / macos-x64 / linux-arm64 同理
 
-# ② 或源码构建
+# ② 或从源码装到全局（~/.cargo/bin，之后任意目录可直接 `fiora`）
+cargo install --path crates/fiora-cli
+# ③ 或仅构建
 cargo build --release && export PATH="$PWD/target/release:$PATH"
 ```
 
