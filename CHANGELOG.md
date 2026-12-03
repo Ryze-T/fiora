@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [0.3.1] — 2026-12-03
+
 ### Fixed（真实仓库试跑暴露）
 - **类别归一扩大**：真实仓库（966 Go 文件）实测，65 条鉴权类 TP 用了 8 种类别串，
   其中 3 种是**规则名**（模型把候选 slug `unauth-go-handler-no-auth` / `floor-ssrf-go` /
