@@ -226,6 +226,22 @@ pub fn extract_json(text: &str) -> &str {
         .map(|(a, _)| a)
         .unwrap_or(cleaned)
         .trim();
+    // 模型在 JSON **前面**写了一段分析摘要（真实仓库实测：「Analysis summary before
+    // emitting the JSON: … `Object.assign(new Error, {code: literal})` …」然后才是
+    // `{"findings":…}`）。`find('{')` 命中的是摘要里的 `{code: literal}`，整段就废了，
+    // 一个 30 条候选的批次全部落进拒答。从后往前找最后一个顶层 `{"findings"` /
+    // `{"compositions"` / `{"conclusion"` 开头，它才是正文。
+    for anchor in ["{\"findings\"", "{\"compositions\"", "{\"conclusion\""] {
+        if let Some(i) = cleaned.rfind(anchor) {
+            let end = cleaned[i..]
+                .rfind('}')
+                .map(|e| i + e)
+                .unwrap_or(cleaned.len().saturating_sub(1));
+            if end > i {
+                return &cleaned[i..=end];
+            }
+        }
+    }
     let start = cleaned.find(['{', '[']);
     let end = cleaned.rfind(['}', ']']);
     match (start, end) {
@@ -1263,5 +1279,30 @@ mod lift_tests {
         assert_eq!(out.findings.len(), 1);
         assert!(out.findings[0].repro_pack.is_some());
         assert_eq!(out.findings[0].repro_pack.as_ref().unwrap().actual, "49");
+    }
+}
+
+#[cfg(test)]
+mod prose_before_json_tests {
+    use super::{extract_json, parse_judge_output};
+
+    #[test]
+    fn analysis_prose_before_the_json_does_not_poison_extraction() {
+        // 真实仓库实测：模型先写分析摘要（里面带 `{code: literal}`），再写正文。
+        // `find('{')` 命中摘要里的花括号，30 条候选的批次全部落进拒答。
+        let text = r#"Analysis summary before emitting the JSON:
+
+- **x**: `Object.assign(new Error, {code: literal})` is fixed keys.
+
+No HIGH+ issue survives.
+
+{"findings":[],"refusals":[]}"#;
+        let out = parse_judge_output(text).expect("prose + JSON must parse");
+        assert!(out.findings.is_empty());
+        assert_eq!(extract_json(text), r#"{"findings":[],"refusals":[]}"#);
+        assert_eq!(
+            extract_json(r#"{"findings":[],"refusals":[]}"#),
+            r#"{"findings":[],"refusals":[]}"#
+        );
     }
 }

@@ -193,6 +193,39 @@ OpenMausBot（7788 源文件 TS 单体）实测驱动。目标：把扫描时间
   `taint-js-eval` 去掉 `setTimeout(...)` sink（用户可控的 setTimeout 几乎都是延迟毫秒数）。
   规则门禁 35/35 不掉。
 
+### Fixed（第三次全量跑暴露的两个韧性缺陷）
+
+- **一个批次的 provider 错误不再杀掉整场**：mimo 发了一个空名 tool_call，API 回 400
+  （pi exit 0，`stopReason=error`）。此前 `runner.run()` 把它转成 `Err`，`judge_batch`
+  用 `?` 往上抛，138 批跑了 4 批就死。现在错误放进 `outcome.errors` 返回 `Ok`，
+  `judge_batch` 把该批记为拒答（`provider error: …`）继续下一批。硬失败（pi 起不来、
+  无输出）仍走 `Err`；
+- **模型在 JSON 前面写分析摘要不再毒化提取**：实测回复是「Analysis summary before
+  emitting the JSON: … `Object.assign(new Error, {code: literal})` …」然后才是
+  `{"findings":…}`。`find('{')` 命中摘要里的花括号，30 条候选的批次全部落进拒答。
+  `extract_json` 现在从后往前找最后一个 `{"findings"` / `{"compositions"` /
+  `{"conclusion"` 开头。
+
+### 第三次全量跑（OpenMausBot，减负后）
+
+138 批次（上次 576）· 690 文件 · 1437 条 · 670 万 token（上次 1880 万）· 约 2.5 小时
+（上次 6 小时）。**1 TP / 1 HIGH**：`server/routes/bot-messages.ts:365` 共享服务器回环
+可注入他人 Full-access 线程——这条作者在 SECURITY.md 里标注为 "Known and documented,
+not yet closed"，fiora 独立找到并给出了完整的三要素链和 curl PoC。
+
+**但召回掉了**：上次 4 HIGH，这次 1 HIGH。逐条核对：
+
+| 上次的发现 | 这次 | 原因 |
+|---|---|---|
+| `registry.ts:325` bot 可把 API key 发往任意地址 | 没找到 | 模型方差。候选只有 `floor-const-credential:126`，上次是判定时「顺带读文件」发现的，这次没读 |
+| `peer-provenance.ts:171` escapeNotes 填充绕过 | 判 FP | 模型方差。上次 TP + trigger-proven，这次「是防御函数非 sink」。重判一次仍 FP |
+| `shared-computer-access.mjs:150/169` Win32 尾随空格 | 批次拒答 → 修后重判 FP | 第一次是 extract_json 缺陷（已修）；重判后模型认为「逐级 lstat 拒链接」——没看到 Win32 归一化 |
+
+**结论**：减负本身没丢召回（三个文件都在判定范围内），丢的是**模型方差**——同一份代码、
+同一个模型，两次判定结论不同。这是单模型 + 单次判定的固有波动，不是 fiora 的 bug。
+缓解方向（未做）：对 HIGH 候选做两次独立判定取并集，或把上次的 TP 作为「已知」喂进
+INFO.md 让判定层带着假设去看。
+
 ## [0.3.0] — 2026-11-30
 
 ### Added（判定输出的结构化约束）

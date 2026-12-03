@@ -1183,3 +1183,74 @@ fn same_shape_candidates_collapse_into_one_line() {
         snippet_shape("db.query(`SELECT ${y}`)")
     );
 }
+
+#[test]
+fn a_provider_error_on_one_batch_does_not_kill_the_run() {
+    // 真实仓库实测：mimo 发了一个空名 tool_call，API 回 400（pi exit 0，stopReason=error）。
+    // 此前 judge_batch 用 `?` 往上抛，138 批跑了 4 批就死。现在该批记为拒答、继续下一批。
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(root.join("api")).unwrap();
+    let ledger = Ledger::open(root.join(".fiora")).unwrap();
+    for (i, rel) in ["api/a.go", "api/b.go"].iter().enumerate() {
+        ledger.init_file(rel).unwrap();
+        ledger
+            .merge_candidates(rel, vec![candidate(&format!("floor-ssrf-go-{i}"), rel, 3)])
+            .unwrap();
+    }
+    // batch 0 (api/a.go) → provider error; batch 1 (api/b.go) → clean verdict
+    let script = r#"#!/usr/bin/env python3
+import sys, json
+prompt = sys.argv[-1]
+if "api/a.go" in prompt and "evidence-backed code audit" in prompt:
+    ev = [{"type":"session","id":"s0"},
+          {"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"400: tool_calls[1] is missing a function name","content":[]}},
+          {"type":"agent_settled","aborted":False}]
+else:
+    payload = {"findings": [], "refusals": []} if "evidence-backed code audit" in prompt else []
+    ev = [{"type":"session","id":"s1"},{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":json.dumps(payload)}]}},{"type":"message_update","usage":{"input":1,"output":1,"cost":{"total":0}}},{"type":"agent_settled","aborted":False}]
+print("\n".join(json.dumps(e) for e in ev))
+"#;
+    let bin = dir.path().join("fake-pi");
+    std::fs::write(&bin, script).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let runner = PiRunner::from_binary(bin);
+    let cfg = ProcessConfig {
+        batch_files: 1,
+        revalidate: false,
+        ..Default::default()
+    };
+    let summary = process_pending(
+        &fiora_processor::RunContext {
+            runner: &runner,
+            root: &root,
+            ledger: &ledger,
+            run_id: "r",
+            prompts_dir: None,
+            tech_tags: &[],
+            info_md: "",
+            hunt_memo: None,
+        },
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(
+        summary.refusals, 1,
+        "the failed batch is recorded as a refusal"
+    );
+    let a = ledger.load_file("api/a.go").unwrap().unwrap();
+    assert!(
+        a.analysis_history.iter().any(|h| h
+            .refusal_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("provider error")),
+        "{:?}",
+        a.analysis_history
+    );
+    let b = ledger.load_file("api/b.go").unwrap().unwrap();
+    assert_eq!(b.status, FileStatus::Analyzed, "the next batch still ran");
+}

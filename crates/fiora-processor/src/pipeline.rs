@@ -1032,6 +1032,42 @@ fn judge_batch(
     let outcome = runner.run(root, &req)?;
     part.cost.merge(&outcome.cost);
     agent.session_id = outcome.session_id.clone();
+    // provider 错误（400/429/5xx）pi 仍 exit 0，只在 stopReason=error 里带。
+    // 此前直接走到 parse → 空 text → 修复轮 → 再失败 → 整个 run 退出
+    // （真实仓库实测：mimo 发了一个空名 tool_call，API 回 400，138 批跑了 4 批就死）。
+    // 一个批次的 provider 错误不该杀掉整场：记为该批全部拒答（留痕），继续下一批。
+    if !outcome.errors.is_empty() {
+        let err = outcome.errors.join("; ");
+        for (rel, _cands) in batch {
+            ledger
+                .append_analysis(
+                    rel,
+                    fiora_core::AnalysisEntry {
+                        run_id: run_id.to_string(),
+                        agent: agent.clone(),
+                        at: fiora_core::util::now_iso(),
+                        summary: format!(
+                            "provider error, batch not judged: {}",
+                            err.chars().take(200).collect::<String>()
+                        ),
+                        finding_ids: vec![],
+                        refused: Some(true),
+                        refusal_note: Some(format!("provider error: {err}")),
+                    },
+                )
+                .map_err(PipelineError::Io)?;
+            ledger
+                .complete(rel, FileStatus::Analyzed)
+                .map_err(PipelineError::Io)?;
+            part.files += 1;
+        }
+        ledger
+            .record_cost(run_id, &outcome.cost, &fiora_core::util::now_iso())
+            .map_err(PipelineError::Io)?;
+        part.refusals += 1;
+        eprintln!("process: batch {batch_idx} skipped (provider error): {err}");
+        return Ok(part);
+    }
 
     let first = match parse_judge_output(&outcome.text) {
         Ok(o) => o,

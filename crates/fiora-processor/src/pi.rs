@@ -256,16 +256,12 @@ impl PiRunner {
         // 鉴权/限流这类 provider 错误 pi 会以 exit 0 + 合法事件流返回，只是
         // 内容为空。空回答 + 有错误 = 这一批根本没跑，必须报错，不能记成一致
         // 的「模型拒绝」把召回率悄悄打成 0。
-        if outcome.text.trim().is_empty() && !outcome.errors.is_empty() {
-            return Err(PiError::Failed {
-                status: out.status.code(),
-                detail: if stderr.trim().is_empty() {
-                    outcome.errors.join("; ")
-                } else {
-                    format!("{stderr}; {}", outcome.errors.join("; "))
-                },
-            });
-        }
+        //
+        // 但「报错」的粒度是**这一批**，不是整场：此前这里返回 Err，judge_batch
+        // 用 `?` 往上抛，process_pending 整个退出——真实仓库实测 mimo 发了一个
+        // 空名 tool_call，API 回 400，138 批跑了 4 批就死。现在把错误放进
+        // outcome.errors 返回 Ok，由 judge_batch 决定「记为拒答、继续下一批」。
+        // 真正的硬失败（pi 二进制起不来、无输出）仍走上面的 Err 分支。
         Ok(outcome)
     }
 }

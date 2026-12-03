@@ -80,7 +80,7 @@ fn runner_fails_loudly_when_the_model_returned_nothing() {
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
 
     let runner = PiRunner::from_binary(bin);
-    let err = runner
+    let outcome = runner
         .run(
             dir.path(),
             &PiRequest {
@@ -96,8 +96,18 @@ fn runner_fails_loudly_when_the_model_returned_nothing() {
                 force_schema_from_start: false,
             },
         )
-        .expect_err("空回答 + provider 错误必须硬失败");
-    assert!(format!("{err}").contains("AuthenticationError"), "{err}");
+        .expect("provider 错误不再硬失败：错误随 outcome 返回，由调用方决定粒度");
+    // 空回答 + provider 错误必须**可见**：errors 非空、text 为空、assistant_turns 为 0，
+    // 调用方据此把这一批记为拒答而不是「模型拒绝」。
+    assert!(outcome.text.trim().is_empty());
+    assert!(
+        outcome
+            .errors
+            .iter()
+            .any(|e| e.contains("AuthenticationError")),
+        "{:?}",
+        outcome.errors
+    );
 }
 
 #[test]
