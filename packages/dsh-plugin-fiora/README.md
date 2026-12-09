@@ -27,6 +27,20 @@ Then open **fiora audit** in the sidebar.
 - `fiora` on the Host's `PATH`.
 - A model configured for fiora (pi `models.json`); the panel's model field is optional.
 
+## Developing the plugin
+
+The Host reads `client.js` once when the plugin loads and serves it under an
+immutable, revision-stamped URL. **Editing `client.js` and refreshing the page is
+not enough**: the browser keeps the cached revision. After an edit, trigger a
+profile recomposition so the Host re-reads the linked package:
+
+- toggle the plugin off and on in **Plugins**, or
+- touch the profile manifest (`~/.dsh/profiles/<profile>/package.json`), or
+- restart DSH.
+
+Then refresh the page. If the panel is blank, open the console and look for
+`slot entry crashed in 'main'`; the stack names the failing line.
+
 ## How it works
 
 ```
