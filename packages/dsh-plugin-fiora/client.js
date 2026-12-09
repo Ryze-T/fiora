@@ -81,7 +81,8 @@ window.__ModuleLoader__.load({
       const base = repo.replace(/\/+$/, '') + '/.fiora';
       const meta = await readJson(remote, sid, base + '/audit-meta.json');
       const runs = await listDir(remote, sid, base + '/runs');
-      if (runs.err === 'workspace-file/outside-workspace') return { outside: true };
+      // `list` is workspace-scoped: any failure other than not-found means the path is out of reach.
+      if (runs.err && runs.err !== 'workspace-file/not-found') return { outside: true };
       const fids = await listDir(remote, sid, base + '/findings');
       if (meta.err && runs.err && fids.err) return { none: true };
       let tokensIn = 0, tokensOut = 0;
@@ -159,13 +160,13 @@ window.__ModuleLoader__.load({
       const [err, setErr] = useState('');
 
       const rows = useMemo(() => (sessions ? sessions.ids.map(id => sessions.byId[id]).filter(r => r && !r.blank) : []), [sessions]);
-      useEffect(() => { if (!sessionId && rows.length) setSessionId(rows[0].sessionId); }, [rows, sessionId]);
+      useEffect(() => { if (!sessionId && rows.length) setSessionId(rows[0].id); }, [rows, sessionId]);
 
       const typed = target.trim();
       const isLocal = typed && !isUrl(typed);
       const validPath = isLocal && typed.startsWith('/');
       const repo = isUrl(typed) ? CLONE_DIR : typed;
-      const session = rows.find(r => r.sessionId === sessionId);
+      const session = rows.find(r => r.id === sessionId);
       // A local target must sit inside the selected Session's workspace: `list` is workspace-scoped.
       const outside = Boolean(validPath && session && session.cwd && !(repo === session.cwd || repo.startsWith(session.cwd.replace(/\/+$/, '') + '/')));
 
@@ -210,7 +211,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'fiora-card' },
           h(Field, { label: t('target') }, h('input', { value: target, placeholder: t('targetHint'), onChange: e => setTarget(e.target.value) })),
           h(Field, { label: t('session') }, h('select', { value: sessionId, onChange: e => setSessionId(e.target.value) },
-            rows.map(r => h('option', { key: r.sessionId, value: r.sessionId }, (r.cwd || r.sessionId).split('/').pop() + ' — ' + r.sessionId.slice(0, 8))))),
+            rows.map(r => h('option', { key: r.id, value: r.id }, (r.cwd || r.id).split('/').pop() + ' — ' + r.id.slice(0, 8))))),
           h(Field, { label: t('model') }, h('input', { value: model, placeholder: t('modelHint'), onChange: e => setModel(e.target.value) })),
           h(Field, { label: t('workers') }, h('input', { value: workers, onChange: e => setWorkers(e.target.value) })),
           h('div', { className: 'fiora-row' }, h('button', { disabled: busy, onClick: start }, busy ? t('sending') : t('start')), note ? h('span', { className: 'fiora-note' }, note) : null),
