@@ -1,7 +1,0 @@
-{
-  "meta": {
-    "title": "fiora audit",
-    "description": "Start a fiora code audit on a local path or remote repository, follow its progress, and browse the findings.",
-    "detail": "docs/DETAIL.md"
-  }
-}

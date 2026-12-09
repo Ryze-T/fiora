@@ -1,7 +1,0 @@
-{
-  "meta": {
-    "title": "fiora 审计",
-    "description": "对本地路径或远端仓库发起 fiora 代码审计，查看扫描进度和漏洞列表。",
-    "detail": "docs/DETAIL.md"
-  }
-}
