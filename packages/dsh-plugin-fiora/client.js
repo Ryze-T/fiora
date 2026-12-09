@@ -145,8 +145,10 @@ window.__ModuleLoader__.load({
     }
 
     function FioraPanel(props) {
-      const { t, hooks, remote, openSession } = props;
-      const sessions = hooks.useSessions(s => s);
+      // Root standard hooks arrive as flat props: `useSessions`, not `hooks.useSessions`.
+      const { useSessions, remote, openSession } = props;
+      const t = typeof props.t === 'function' ? props.t : k => k;
+      const sessions = useSessions ? useSessions(s => s) : undefined;
       const [target, setTarget] = useState('');
       const [sessionId, setSessionId] = useState('');
       const [model, setModel] = useState('');
