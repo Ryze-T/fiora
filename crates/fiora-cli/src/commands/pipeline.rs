@@ -27,11 +27,9 @@ pub(crate) fn cmd_run(
 ) -> Result<(), String> {
     crate::support::validate_severity(severity)?;
     // 判定永远全量（每条候选都会拿到结论）；资源调节阀是 --severity（严重度范围）。
-    let (explore_budget, explore_rounds): (Option<usize>, usize) = match explore_override {
-        Some(0) => (Some(0), 2),
-        Some(n) => (Some(n), 2),
-        None => (None, 2),
-    };
+    let explore_budget = explore_override;
+    // 探索固定跑 2 轮：轮 1 广扫，轮 2 沿线索深挖。
+    const EXPLORE_ROUNDS: usize = 2;
     println!("== fiora run ==");
     cmd_scan(root)?;
     if dry_run {
@@ -58,7 +56,7 @@ pub(crate) fn cmd_run(
     } else {
         println!("profile: 沿用既有 .fiora/profile.json（fiora profile --refresh 重提）");
     }
-    // L2 语义探索通道：规则面之外的 AI 自挖（预算自动，深度由 --depth 控制）
+    // L1 通道 B 语义探索：规则面之外的 AI 自挖（预算自动，轮数固定 2 轮）
     match explore_budget {
         Some(0) => {}
         b => {
@@ -66,11 +64,11 @@ pub(crate) fn cmd_run(
                 Some(n) => format!("{n}"),
                 None => "auto".to_string(),
             };
-            println!("== explore (budget {label}, rounds {explore_rounds}) ==");
+            println!("== explore (budget {label}, rounds {EXPLORE_ROUNDS}) ==");
             super::explore::cmd_explore(
                 root,
                 b,
-                explore_rounds,
+                EXPLORE_ROUNDS,
                 model.clone(),
                 thinking.unwrap_or("high"),
                 workers,
@@ -88,8 +86,12 @@ pub(crate) fn cmd_run(
         let n = ledger.list_finding_ids().map_err(|e| e.to_string())?.len();
         if n >= 3 {
             println!("== compose（组合假设搜索）== ");
-            let _ =
-                super::compose::cmd_compose(root, model_for_compose, thinking.unwrap_or("xhigh"));
+            if let Err(e) =
+                super::compose::cmd_compose(root, model_for_compose, thinking.unwrap_or("xhigh"))
+            {
+                // 组合狩猎是增量阶段：失败不推翻已落账的判定，但必须留痕。
+                eprintln!("compose: 组合狩猎失败（{e}），继续出报告");
+            }
         }
     }
     // 验证由工作台 Agent 完成（`fiora verify record` 回填），管线不再自动 prove。

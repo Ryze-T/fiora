@@ -5,6 +5,20 @@
 
 ## [Unreleased]
 
+## [0.3.2] — 2026-12-16
+
+### Fixed
+
+- **多 worker 重复认领同一文件**：`Ledger::claim` 的读-判断-写之间没有加锁，`--workers N`（N>1）时
+  多个线程可能同时认领同一批文件、重复判定并重复计费。现在整个过程持有账本的读改写锁。
+- **组合狩猎失败被静默吞掉**：`fiora run` 末尾的 compose 阶段用 `let _ =` 丢弃错误，模型或
+  运行时出错时报告照常生成，但没有任何提示。现在失败会在 stderr 打印原因并继续出报告。
+- **`Severity::rank()` 把 Info / HighBug / Bug 混为同一档**：三者此前都映射为 1，排序时无法
+  区分。现在 HighBug=1、Bug 与 Info=0。**注意**：`--severity all` 的阈值是 1，Bug 与 Info
+  级发现不再出现在报告和 SARIF 导出里（仍落账）。
+- `cmd_run` 里 `explore_rounds` 的三个分支都返回 2，改为常量 `EXPLORE_ROUNDS`；修正了提到
+  不存在的 `--depth` 参数的注释。
+
 ## [0.3.1] — 2026-12-03
 
 ### Fixed（真实仓库试跑暴露）

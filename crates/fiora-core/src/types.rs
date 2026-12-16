@@ -33,7 +33,9 @@ impl Severity {
             Severity::High => 4,
             Severity::Medium => 3,
             Severity::Low => 2,
-            _ => 1,
+            // 非安全缺陷与 Info 同档：都不进默认高危视图，但排序时仍可区分。
+            Severity::HighBug => 1,
+            Severity::Bug | Severity::Info => 0,
         }
     }
 }

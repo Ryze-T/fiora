@@ -666,6 +666,7 @@ impl Ledger {
         run_id: &str,
         ttl: Duration,
     ) -> io::Result<(Vec<String>, Vec<String>)> {
+        let _guard = self.rmw_lock.lock().unwrap();
         let expires = now_ms() + ttl.as_millis() as u64;
         let mut claimed = Vec::new();
         let mut skipped = Vec::new();
