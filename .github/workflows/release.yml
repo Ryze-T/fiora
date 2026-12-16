@@ -61,6 +61,15 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # 校验和由汇总作业单点生成（矩阵作业各自生成会同名互覆）。在 dist/ 内生成，
+      # 文件名不带路径：用户把压缩包和 SHA256SUMS.txt 放同一目录即可直接校验。
+      - name: checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum fiora-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       # 正文 = 安装说明 + 本版 CHANGELOG 段。此前 action 用固定模板覆盖 body，
       # `gh release create` 先写好的发布说明被整段替换掉（v0.3.1 实测）。
       - name: release notes
